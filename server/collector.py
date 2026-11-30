@@ -9,7 +9,8 @@ from urllib3.util.retry import Retry
 from datetime import datetime
 from dotenv import load_dotenv
 
-from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
+from lib.molit_client import TRANSIENT_CODES, fetch_page
+from lib.molit_response import MolitApiError, mask_service_key
 
 load_dotenv()
 
@@ -17,6 +18,10 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "data", "search_house.db")
 REGIONS_PATH = os.path.join(os.path.dirname(__file__), "data", "region_codes.json")
 API_KEY = os.getenv("DATA_API_KEY")
 API_URL = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTradeDev/getRTMSDataSvcAptTradeDev"
+
+# 제공기관 전체가 멈췄을 때 198개 시군구 x 3개월을 다 돌며 20분을 버리지 않는다.
+# 같은 코드로 이만큼 연속 실패하면 그 실행은 어차피 0건이므로 일찍 멈추고 원인을 알린다.
+SYSTEMIC_FAILURE_LIMIT = 12
 
 NEW_SCHEMA_COLUMNS = [
     "id INTEGER PRIMARY KEY AUTOINCREMENT",
@@ -197,13 +202,8 @@ def fetch_and_save(city_code, deal_ymd):
             'pageNo': page_no
         }
 
-        try:
-            response = session.get(API_URL, params=params, timeout=10)
-            response.raise_for_status()
-        except requests.exceptions.RequestException as e:
-            raise MolitApiError("HTTP", f"page {page_no}: {mask_service_key(e)}") from None
+        item_list, total_count = fetch_page(session, API_URL, params, page_no)
 
-        item_list, total_count = parse_molit_response(response.text)
         if not item_list:
             break
 
@@ -317,6 +317,10 @@ def run_collector(target_month=None, months=3):
     skipped = 0
     recompute_failed = False
     grand_total = 0
+    # 제공기관 전면 장애 판정용: 같은 코드로 연속 실패한 횟수
+    consecutive_failures = 0
+    dominant_error = None
+    aborted = False
     try:
         for deal_ymd in target_months:
             total_new = 0
@@ -327,18 +331,34 @@ def run_collector(target_month=None, months=3):
                         new_records, skipped_rows = fetch_and_save(code, deal_ymd)
                     except MolitApiError as e:
                         failed += 1
+                        if e.code == dominant_error:
+                            consecutive_failures += 1
+                        else:
+                            dominant_error = e.code
+                            consecutive_failures = 1
                         print(f"  - {city_name} ({code}): FAILED [{e.code}] {e.message}")
+                        if consecutive_failures >= SYSTEMIC_FAILURE_LIMIT:
+                            aborted = True
+                            print(f"::error::제공기관 API 가 [{e.code}] {e.message} 로 계속 실패해 조기 중단했습니다 "
+                                  f"({consecutive_failures}회 연속). 남은 지역·달은 시도하지 않았습니다.")
+                            break
                         continue
                     except Exception as e:
                         failed += 1
+                        consecutive_failures = 0
                         print(f"  - An error occurred while processing {city_name} ({code}): {mask_service_key(e)}")
                         continue
                     succeeded += 1
+                    consecutive_failures = 0
                     skipped += skipped_rows
                     total_new += new_records
                     print(f"  - {city_name}: {new_records} records saved/updated.")
+                if aborted:
+                    break
             print(f"[{deal_ymd}] {total_new} records saved/updated.")
             grand_total += total_new
+            if aborted:
+                break
 
         print(f"Finished. Total {grand_total} records saved/updated in DB.")
 
@@ -363,6 +383,13 @@ def run_collector(target_month=None, months=3):
             print(f"WAL checkpoint failed: {e}")
 
     print(f"Summary: {succeeded} region-months succeeded, {failed} failed, {skipped} rows skipped.")
+
+    # 전 지역이 같은 코드로 실패하면 코드 문제가 아니라 제공기관 장애다. 다음 사람이
+    # 바로 구분할 수 있도록 원인과 확인 방법을 로그에 남긴다.
+    if failed and succeeded == 0 and dominant_error in TRANSIENT_CODES:
+        print(f"::error::모든 요청이 [{dominant_error}] 로 실패했습니다 — 키·파라미터가 아니라 "
+              f"제공기관(국토교통부 실거래가) 응답 문제입니다. 진단: python server/probe_molit_api.py")
+        print("  data.go.kr 활용지원센터 1566-0025 / 국토교통부 부동산소비자보호기획단 053-663-8657 로 문의하세요.")
 
     # API가 오류에도 HTTP 200 을 주기 때문에 여기서 실패로 끝내지 않으면
     # 워크플로가 성공으로 보여 수집 중단을 알아채지 못한다.
