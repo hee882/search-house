@@ -17,6 +17,7 @@ if str(SERVER_DIR) not in sys.path:
 
 import collector
 import collector_rent
+from lib import molit_client
 from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
 
 
@@ -571,6 +572,107 @@ class RentCollectorFailureReportingTests(CollectorHarness):
 
         self.assertEqual(code, 0)
         self.assertIn("Summary: 2 region-months succeeded, 0 failed, 1 rows skipped.", output)
+
+
+class _ProviderRetryBase(CollectorHarness):
+    """제공기관이 일시에 실패할 때(01·02·04·05·99)의 재시도·조기 중단 공통 설정."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(molit_client, "PROVIDER_RETRY_DELAYS", (0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def provider_error():
+        return FakeResponse(gateway_error("04", "HTTP 에러"))
+
+
+class ProviderRetryTests(_ProviderRetryBase):
+    def test_transient_error_is_retried_and_region_is_saved(self):
+        calls = {"n": 0}
+
+        def responder(params):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return self.provider_error()
+            if params["LAWD_CD"] == "11680":
+                return FakeResponse(ok_response([trade_item(8, 1, "60,000")]))
+            return FakeResponse(ok_response([]))
+
+        code, output = self.collect(responder, target_month="202608")
+
+        self.assertEqual(code, 0)
+        self.assertIn("— 0초 후 재시도", output)
+        self.assertEqual(self.query("SELECT city_code FROM transactions"), [("11680",)])
+        self.assertIn("Summary: 2 region-months succeeded, 0 failed", output)
+
+    def test_retries_are_limited_and_failure_is_counted(self):
+        code, output = self.collect(lambda params: self.provider_error(), target_month="202608")
+
+        self.assertEqual(code, 1)
+        attempts = 1 + len(molit_client.PROVIDER_RETRY_DELAYS)
+        self.assertEqual(len(self.requests_made), 2 * attempts)
+        self.assertIn("0 region-months succeeded, 2 failed", output)
+
+    def test_quota_error_is_not_retried(self):
+        code, output = self.collect(lambda params: FakeResponse(QUOTA_EXCEEDED_XML),
+                                    target_month="202608")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests_made), 2)
+        self.assertIn("[22] LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR", output)
+
+
+class ProviderOutageAbortTests(_ProviderRetryBase):
+    # 조기 중단(SYSTEMIC_FAILURE_LIMIT=12)을 보려면 지역이 12곳보다 많아야 한다.
+    REGIONS = {"서울": {f"구{i}": f"11{i:03d}" for i in range(15)}}
+
+    def test_systemic_outage_stops_before_every_region(self):
+        code, output = self.collect(lambda params: self.provider_error(), target_month="202608")
+
+        self.assertEqual(code, 1)
+        self.assertIn("조기 중단", output)
+        self.assertIn("::error::", output)
+        self.assertEqual(
+            len(self.requests_made), collector.SYSTEMIC_FAILURE_LIMIT * (1 + len(molit_client.PROVIDER_RETRY_DELAYS))
+        )
+        self.assertEqual(self.query("SELECT COUNT(*) FROM transactions"), [(0,)])
+
+
+class RentProviderRetryTests(ProviderRetryTests):
+    module = collector_rent
+
+    def test_transient_error_is_retried_and_region_is_saved(self):
+        calls = {"n": 0}
+
+        def responder(params):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return self.provider_error()
+            if params["LAWD_CD"] == "11680":
+                return FakeResponse(ok_response([rent_item(8, 1, "30,000")]))
+            return FakeResponse(ok_response([]))
+
+        code, output = self.collect(responder, target_month="202608")
+
+        self.assertEqual(code, 0)
+        self.assertIn("— 0초 후 재시도", output)
+        self.assertEqual(self.query("SELECT city_code FROM rent_transactions"), [("11680",)])
+
+
+class RentProviderOutageAbortTests(ProviderOutageAbortTests):
+    module = collector_rent
+
+    def test_systemic_outage_stops_before_every_region(self):
+        code, output = self.collect(lambda params: self.provider_error(), target_month="202608")
+
+        self.assertEqual(code, 1)
+        self.assertIn("조기 중단", output)
+        self.assertEqual(
+            len(self.requests_made), collector_rent.SYSTEMIC_FAILURE_LIMIT * (1 + len(molit_client.PROVIDER_RETRY_DELAYS))
+        )
+        self.assertEqual(self.query("SELECT COUNT(*) FROM rent_transactions"), [(0,)])
 
 
 if __name__ == "__main__":
