@@ -102,10 +102,46 @@ class Location(BaseModel):
     lng: float = Field(ge=-180, le=180)
     name: str = Field(default="Unknown", min_length=1, max_length=200)
 
+# "HH:MM" (00:00~23:59). 그대로 경로 API 시각 문자열에 들어가므로 형식을 엄격히 막는다.
+HHMM_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+
 class UserProfile(BaseModel):
     workplace: Location
     salary: int = Field(ge=0, le=1_000_000)
     transport: Literal["public", "car"]
+    # 사용자가 고른 출근·퇴근 출발 시각. 예전 고정값(08:00 도착, 18:00 출발)에 가까운 값을 기본으로 둔다.
+    depart_morning: str = Field(default="07:30", pattern=HHMM_PATTERN)
+    depart_evening: str = Field(default="18:00", pattern=HHMM_PATTERN)
+
+
+def snap_to_quarter(hhmm):
+    """'HH:MM' 을 15분 단위로 내림해 'HHMM' 으로 돌려준다 (같은 구간끼리 경로 캐시를 공유하려고)."""
+    hour, minute = int(hhmm[:2]), int(hhmm[3:5])
+    return f"{hour:02d}{minute - minute % 15:02d}"
+
+
+def departure_stamp(now, hhmm):
+    """다음 주 월요일 hhmm('HHMM') 출발 시각을 경로 API 형식 'YYYYMMDDHHMM' 으로 만든다.
+
+    평일 출퇴근을 보려는 것이라 요일을 월요일로 고정한다. 오늘이 월요일이어도 그 시각이
+    이미 지났을 수 있어 다음 주 월요일을 쓴다.
+    """
+    days_ahead = (0 - now.weekday()) % 7 or 7
+    day = now + timedelta(days=days_ahead)
+    return f"{day:%Y%m%d}{hhmm}"
+
+
+SLOT_OFFSET_MINUTES = (-30, 0, 30)
+
+def slot_times(hhmm):
+    """고른 출발 시각 앞뒤 30분 'HHMM' 목록. 하루를 벗어나는 시각은 뺀다."""
+    base = int(hhmm[:2]) * 60 + int(hhmm[2:])
+    slots = []
+    for offset in SLOT_OFFSET_MINUTES:
+        minute = base + offset
+        if 0 <= minute < 24 * 60:
+            slots.append(f"{minute // 60:02d}{minute % 60:02d}")
+    return slots
 
 class OptimizeRequest(BaseModel):
     user1: UserProfile
@@ -720,20 +756,49 @@ async def get_stations():
         load_global_data()
     return STATIONS_DATA
 
+def add_morning_slots(results, workplaces, profiles, depart_hhmm, now):
+    """자차 사용자에게 고른 출근 시각 앞뒤 30분의 소요시간을 붙인다 ("30분 일찍 나가면 몇 분 줄어드나").
+
+    최종 결과(최대 5곳)에만 붙여 추가 호출을 결과 수 × 2건으로 묶는다. 실시간 경로 키가 없으면
+    추정치뿐이라 시간대 비교가 의미 없으므로 빈 목록을 준다. 호출은 정밀 분석과 같은 방식으로 병렬로 돈다.
+    """
+    for item in results:
+        for index in (1, 2):
+            item[f"commute_slots_{index}"] = []
+    if not is_realtime_routing_available():
+        return
+
+    plan = []  # (결과, 사람 번호, 시각, 직장 좌표, 이동 수단)
+    for item in results:
+        for index, ((w_lat, w_lng), profile, (am, _)) in enumerate(zip(workplaces, profiles, depart_hhmm), start=1):
+            if profile.transport != 'car':
+                continue
+            for hhmm in slot_times(am):
+                plan.append((item, index, hhmm, am, w_lat, w_lng, profile.transport))
+
+    def measure(entry):
+        item, index, hhmm, am, w_lat, w_lng, transport = entry
+        if hhmm == am:
+            return item[f"commute_morning_{index}"]
+        minutes, _ = get_kakao_commute(CACHE_DB_PATH, item['lat'], item['lng'], w_lat, w_lng,
+                                       transport, departure_time=departure_stamp(now, hhmm))
+        return minutes
+
+    if not plan:
+        return
+    with ThreadPoolExecutor(max_workers=min(PRECISE_ANALYSIS_WORKERS, len(plan))) as pool:
+        minutes_list = list(pool.map(measure, plan))
+    for (item, index, hhmm, *_), minutes in zip(plan, minutes_list):
+        item[f"commute_slots_{index}"].append({"depart": f"{hhmm[:2]}:{hhmm[2:]}", "minutes": minutes})
+
+
 @app.post("/api/optimize")
 def optimize_location(request: OptimizeRequest, http_request: Request):
     if not _check_optimize_rate_limit(_rate_limit_client_key(http_request)):
         raise HTTPException(status_code=429, detail="Too many optimization requests. Please retry later.")
     try:
-        # 1. 날짜 및 시간 설정 (차주 월요일 기준)
+        # 1. 출발 시각 설정: 사용자가 고른 시각을 15분 단위로 맞춰 다음 주 월요일 기준으로 조회한다
         now = datetime.now()
-        days_ahead = 0 - now.weekday()
-        if days_ahead <= 0: days_ahead += 7
-        next_monday = now + timedelta(days=days_ahead)
-        # 08:00 도착을 위해 보통 07:20분경 출발하는 피크 타임 설정
-        time_morning = next_monday.replace(hour=7, minute=20, second=0, microsecond=0).strftime("%Y%m%d%H%M")
-        # 18:00 정시 퇴근 피크 타임 설정
-        time_evening = next_monday.replace(hour=18, minute=0, second=0, microsecond=0).strftime("%Y%m%d%H%M")
 
         # 2. 월 주거비 예산 계산 (만원 단위)
         total_salary = request.user1.salary
@@ -817,6 +882,7 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
         profiles = [request.user1]
         if request.mode == 'couple' and request.user2:
             profiles.append(request.user2)
+        depart_hhmm = [(snap_to_quarter(p.depart_morning), snap_to_quarter(p.depart_evening)) for p in profiles]
 
         # 3-1. 1차 스크리닝: 외부 API 없이 거리 기반 추정으로 점수를 매겨 정밀 분석 대상을 좁힌다.
         # 후보 50곳을 모두 정밀 분석하면 지오코딩·경로 API를 요청당 최대 200회 호출하게 되어
@@ -824,9 +890,9 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
         screened = []
         for spot in top_candidates:
             estimated_times = []
-            for (w_lat, w_lng), profile in zip(workplaces, profiles):
-                morning, _ = estimate_commute(spot['lat'], spot['lng'], w_lat, w_lng, profile.transport, 8)
-                evening, _ = estimate_commute(w_lat, w_lng, spot['lat'], spot['lng'], profile.transport, 18)
+            for (w_lat, w_lng), profile, (am, pm) in zip(workplaces, profiles, depart_hhmm):
+                morning, _ = estimate_commute(spot['lat'], spot['lng'], w_lat, w_lng, profile.transport, int(am[:2]))
+                evening, _ = estimate_commute(w_lat, w_lng, spot['lat'], spot['lng'], profile.transport, int(pm[:2]))
                 estimated_times.append((morning + evening) // 2)
             estimated_hidden = sum(
                 calculate_hidden_life_cost(profile.salary, minutes)
@@ -849,12 +915,12 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
                 spot['lat'], spot['lng'] = precise_lat, precise_lng
 
             times = []
-            for (w_lat, w_lng), profile in zip(workplaces, profiles):
-                # 출근: 08:00 도착 시뮬레이션 / 퇴근: 18:00 정시 출발
+            for (w_lat, w_lng), profile, (am, pm) in zip(workplaces, profiles, depart_hhmm):
+                # 출근·퇴근 모두 사용자가 고른 출발 시각 기준
                 morning, _ = get_kakao_commute(CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
-                                               profile.transport, goal_arrive_time="0800")
+                                               profile.transport, departure_time=departure_stamp(now, am))
                 evening, _ = get_kakao_commute(CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
-                                               profile.transport, departure_time=time_evening)
+                                               profile.transport, departure_time=departure_stamp(now, pm))
                 times.append((morning, evening))
             return spot, times
 
@@ -920,8 +986,10 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
 
         # 최종 가성비 순으로 정렬 (같은 동이 결과를 독점하지 않도록 추려냄)
         results.sort(key=lambda x: x['score'])
+        final_results = diversify_results(results)
+        add_morning_slots(final_results, workplaces, profiles, depart_hhmm, now)
         return {
-            "results": diversify_results(results),
+            "results": final_results,
             "meta": {
                 # 카카오 REST 키가 없으면 소요시간·좌표가 모두 추정값이므로 클라이언트가 그대로 안내한다
                 "realtime_routing": is_realtime_routing_available(),
