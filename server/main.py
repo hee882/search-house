@@ -176,6 +176,7 @@ CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or os.path.join(BASE_DIR, "server", "
 PRECOMPUTED_DB_PATH = os.getenv("PRECOMPUTED_DB_PATH") or os.path.join(BASE_DIR, "server", "data", "precomputed.db")
 STATIONS_PATH = os.path.join(BASE_DIR, "server", "data", "stations.json")
 DONG_COORDS_PATH = os.path.join(BASE_DIR, "server", "data", "dong_coordinates.json")
+REGION_CODES_PATH = os.path.join(BASE_DIR, "server", "data", "region_codes.json")
 FRONTEND_DIST = os.path.join(BASE_DIR, "client", "dist")
 
 # --- Global Data ---
@@ -184,6 +185,7 @@ PRECOMPUTED = PrecomputedStore(PRECOMPUTED_DB_PATH)
 DONG_COORDS = {}
 DISTRICT_CENTERS = {}  # city_code -> 구 내 동 좌표의 평균(대표 좌표)
 RENT_HAS_CONTRACT_TYPE = False  # 수집기가 계약구분(신규/갱신)을 저장하기 시작했는지
+REGION_NAMES = {}  # city_code -> '서울 강남구' (단지 검색 결과 표시용)
 
 def _build_district_centers(dong_coords):
     """구(city_code)별 동 좌표 평균을 대표 좌표로 계산.
@@ -220,7 +222,7 @@ def _rent_table_has_contract_type():
 
 
 def load_global_data():
-    global STATIONS_DATA, DONG_COORDS, DISTRICT_CENTERS, RENT_HAS_CONTRACT_TYPE
+    global STATIONS_DATA, DONG_COORDS, DISTRICT_CENTERS, RENT_HAS_CONTRACT_TYPE, REGION_NAMES
     try:
         if os.path.exists(STATIONS_PATH):
             with open(STATIONS_PATH, "r", encoding="utf-8") as f:
@@ -232,6 +234,13 @@ def load_global_data():
                 DONG_COORDS = json.load(f)
             logger.info(f"Loaded {len(DONG_COORDS)} dong coordinates")
         DISTRICT_CENTERS = _build_district_centers(DONG_COORDS)
+
+        if os.path.exists(REGION_CODES_PATH):
+            with open(REGION_CODES_PATH, "r", encoding="utf-8") as f:
+                REGION_NAMES = {
+                    str(code): f"{province} {city}"
+                    for province, cities in json.load(f).items() for city, code in cities.items()
+                }
         logger.info(f"Built {len(DISTRICT_CENTERS)} district centers")
 
         RENT_HAS_CONTRACT_TYPE = _rent_table_has_contract_type()
@@ -797,125 +806,247 @@ def add_morning_slots(results, workplaces, profiles, depart_hhmm, now):
         item[f"commute_slots_{index}"].append({"depart": f"{hhmm[:2]}:{hhmm[2:]}", "minutes": minutes})
 
 
+def _commute_plan(request):
+    """요청 하나에서 사람별 직장 좌표·프로필·출발 시각·회사 쪽 역 도보를 한 번만 계산해 둔다."""
+    workplaces = [(request.user1.workplace.lat, request.user1.workplace.lng)]
+    profiles = [request.user1]
+    if request.mode == 'couple' and request.user2:
+        workplaces.append((request.user2.workplace.lat, request.user2.workplace.lng))
+        profiles.append(request.user2)
+    return {
+        "workplaces": workplaces,
+        "profiles": profiles,
+        "depart_hhmm": [(snap_to_quarter(p.depart_morning), snap_to_quarter(p.depart_evening)) for p in profiles],
+        # 대중교통 사용자의 회사 근처 역 도보 시간은 요청마다 한 번만 구한다
+        "work_station_walks": [
+            work_walks(w_lat, w_lng, STATIONS_DATA) if p.transport == 'public' else {}
+            for (w_lat, w_lng), p in zip(workplaces, profiles)
+        ],
+    }
+
+
+def _preference_weights(preference):
+    """성향 가중치 (고정비, 숨은 생활비). 1차 스크리닝과 최종 점수에 같이 쓴다."""
+    if preference == 'money':
+        return 1.6, 0.4
+    if preference == 'time':
+        return 0.4, 1.6
+    return 1.0, 1.0
+
+
+def _monthly_budget(request):
+    """월 주거비 예산 (만원)."""
+    total_salary = request.user1.salary
+    if request.mode == 'couple' and request.user2:
+        total_salary += request.user2.salary
+    return round((total_salary * 10000 / 12) * request.housing_ratio / 10000)
+
+
+def _request_aggregates(request, now):
+    """요청 조건(유형·면적·연식, 최근 12개월)에 맞는 단지별 대표 시세."""
+    min_build_year = now.year - request.max_building_age if request.max_building_age > 0 else 0
+    min_month_index = (now.year * 12 + now.month) - 12
+    return get_complex_aggregates(
+        request.resident_type, request.min_area, request.max_area, min_build_year, min_month_index,
+    )
+
+
+def _make_spot(row, request):
+    """집계 한 줄을 후보 dict 로 만든다. 좌표를 전혀 못 정하면 None."""
+    apt_name, dong_name, city_code = row[0], row[1], row[2]
+    avg_deposit, avg_rent, avg_area = int(row[3]), int(row[4]), row[5]
+
+    # 좌표 정보 획득 (동 좌표 기반)
+    lat, lng = None, None
+    coord = DONG_COORDS.get(f"{city_code}_{dong_name}")
+    if coord:
+        lat, lng = coord['lat'], coord['lng']
+    else:
+        # 동 좌표가 없으면 구(city_code) 중심 좌표로 대체한다.
+        # 사전순 첫 동을 쓰던 방식은 구 경계 쪽으로 크게 치우쳐
+        # 통근 시간과 최근접역이 실제와 어긋났다.
+        center = DISTRICT_CENTERS.get(city_code)
+        if center:
+            lat, lng = center['lat'], center['lng']
+
+    # 미리 계산한 단지 좌표가 있으면 그것이 가장 정확하다 (조회 때 지오코딩 API 를 부르지 않아도 된다)
+    complex_key, coord_precise = None, False
+    pre = PRECOMPUTED.complex(city_code, dong_name, apt_name)
+    if pre:
+        complex_key = pre[0]
+        if pre[1] is not None and pre[2] is not None:
+            lat, lng, coord_precise = pre[1], pre[2], True
+
+    if not lat:
+        return None
+    return {
+        "name": apt_name, "dong": dong_name, "city_code": city_code,
+        "lat": lat, "lng": lng,
+        "monthly_housing_cost": calculate_monthly_housing_cost(
+            avg_deposit, avg_rent, request.available_cash, request.resident_type
+        ),
+        "avg_deposit": avg_deposit, "avg_rent": avg_rent,
+        "avg_area": avg_area, "complex_key": complex_key, "coord_precise": coord_precise,
+    }
+
+
+def _public_door_to_door(plan, spot, index):
+    """대중교통 도어투도어 (분, 내역) 또는 None. 미리 계산한 데이터만 써서 API 호출이 없다."""
+    if plan["profiles"][index].transport != 'public':
+        return None
+    return door_to_door(PRECOMPUTED, spot.get('complex_key'), plan["work_station_walks"][index])
+
+
+def _measure_commute(plan, spot, now):
+    """한 후보의 정밀 좌표와 출퇴근 소요시간을 구한다 (후보 간 독립적이라 병렬 실행)."""
+    if not spot.get('coord_precise'):
+        precise_lat, precise_lng = get_precise_coordinates(CACHE_DB_PATH, spot['name'], spot['dong'], spot['city_code'])
+        # 단지 좌표를 못 얻으면 법정동·구 중심 좌표가 그대로 남는다.
+        # 클라이언트가 자체 좌표 보정을 할지 판단할 수 있게 구분해 둔다.
+        spot['coord_precise'] = bool(precise_lat and precise_lng)
+        if spot['coord_precise']:
+            spot['lat'], spot['lng'] = precise_lat, precise_lng
+
+    times = []
+    details = []
+    for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(
+            zip(plan["workplaces"], plan["profiles"], plan["depart_hhmm"])):
+        d2d = _public_door_to_door(plan, spot, index)
+        details.append(d2d[1] if d2d else None)
+        if d2d:
+            # 전철 시간은 출근·퇴근 방향이 같다고 본다 (시간대별 차이는 다음 단계)
+            times.append((d2d[0], d2d[0]))
+            continue
+        # 출근·퇴근 모두 사용자가 고른 출발 시각 기준
+        morning, _ = get_kakao_commute(CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
+                                       profile.transport, departure_time=departure_stamp(now, am))
+        evening, _ = get_kakao_commute(CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
+                                       profile.transport, departure_time=departure_stamp(now, pm))
+        times.append((morning, evening))
+    spot['commute_details'] = details
+    return spot, times
+
+
+def _measure_all(plan, spots, now):
+    if not spots:
+        return []
+    with ThreadPoolExecutor(max_workers=min(PRECISE_ANALYSIS_WORKERS, len(spots))) as pool:
+        return list(pool.map(lambda spot: _measure_commute(plan, spot, now), spots))
+
+
+BASE_TRANSPORT_COST = 10  # 기본 교통비 (만원)
+
+
+def _build_result(spot, commute_times, request):
+    """정밀 측정이 끝난 후보 하나를 응답 항목으로 만든다."""
+    w_fixed, w_hidden = _preference_weights(request.preference)
+    morning_time1, evening_time1 = commute_times[0]
+    avg_time1 = (morning_time1 + evening_time1) // 2
+
+    morning_time2, evening_time2, avg_time2 = 0, 0, 0
+    if len(commute_times) > 1:
+        morning_time2, evening_time2 = commute_times[1]
+        avg_time2 = (morning_time2 + evening_time2) // 2
+
+    # 기회비용 계산 (평균 시간 기준)
+    hidden_cost1 = calculate_hidden_life_cost(request.user1.salary, avg_time1)
+    hidden_cost2 = calculate_hidden_life_cost(request.user2.salary, avg_time2) if request.mode == 'couple' and request.user2 else 0
+
+    # 성향 가중치 적용
+    fixed_monthly_exp = spot['monthly_housing_cost'] + BASE_TRANSPORT_COST
+    total_hidden_life_cost = hidden_cost1 + hidden_cost2
+
+    weighted_score = int(fixed_monthly_exp * w_fixed + total_hidden_life_cost * w_hidden)
+    total_opp_cost = fixed_monthly_exp + total_hidden_life_cost
+
+    nearest_stations = get_nearest_stations(spot['lat'], spot['lng'])
+    if request.resident_type == 'buy':
+        price_label = "매매"
+    else:
+        price_label = "전세" if spot['avg_rent'] == 0 else "월세"
+    details = spot.get('commute_details') or []
+    return {
+        "name": spot['name'], "lat": spot['lat'], "lng": spot['lng'],
+        "coord_precise": spot['coord_precise'],
+        "nearest_stations": nearest_stations,
+        "dong": spot['dong'],
+        "city_code": spot['city_code'],
+        "total_cost": total_opp_cost,
+        "commute_time_1": avg_time1,
+        "commute_morning_1": morning_time1,
+        "commute_evening_1": evening_time1,
+        "commute_time_2": avg_time2,
+        "commute_morning_2": morning_time2,
+        "commute_evening_2": evening_time2,
+        # 대중교통 도어투도어 내역 (단지 근처 역, 회사 근처 역, 도보·탑승 분, 환승). 없으면 null
+        "commute_detail_1": details[0] if details else None,
+        "commute_detail_2": details[1] if len(details) > 1 else None,
+        "complexes": [{
+            "name": spot['name'], "dong": spot['dong'], "rent_type": price_label,
+            "display_price_label": price_label,
+            "display_price_value": (
+                f"{format_price_kr(spot['avg_deposit'])} / 월 {spot['avg_rent']:,}만"
+                if spot['avg_rent'] > 0 else format_price_kr(spot['avg_deposit'])
+            ),
+            "fixed_monthly_exp": fixed_monthly_exp,
+            "hidden_life_cost": total_hidden_life_cost,
+            "total_opp_cost": total_opp_cost,
+            "avg_area": spot['avg_area'],
+            "loan_amount": max(0, spot['avg_deposit'] - request.available_cash) if request.available_cash > 0 else 0,
+            "loan_monthly": round(
+                max(0, spot['avg_deposit'] - request.available_cash)
+                * (MORTGAGE_RATE if request.resident_type == 'buy' else JEONSE_LOAN_RATE) / 12
+            ) if request.available_cash > 0 else 0,
+        }],
+        "score": weighted_score
+    }
+
+
+def _response_meta(request):
+    # 카카오 REST 키가 없으면 소요시간·좌표가 모두 추정값이므로 클라이언트가 그대로 안내한다
+    return {"realtime_routing": is_realtime_routing_available(), "resident_type": request.resident_type}
+
+
 @app.post("/api/optimize")
 def optimize_location(request: OptimizeRequest, http_request: Request):
     if not _check_optimize_rate_limit(_rate_limit_client_key(http_request)):
         raise HTTPException(status_code=429, detail="Too many optimization requests. Please retry later.")
     try:
-        # 1. 출발 시각 설정: 사용자가 고른 시각을 15분 단위로 맞춰 다음 주 월요일 기준으로 조회한다
+        # 출발 시각: 사용자가 고른 시각을 15분 단위로 맞춰 다음 주 월요일 기준으로 조회한다
         now = datetime.now()
+        max_housing_budget = _monthly_budget(request)
+        plan = _commute_plan(request)
+        workplaces = plan["workplaces"]
 
-        # 2. 월 주거비 예산 계산 (만원 단위)
-        total_salary = request.user1.salary
-        if request.mode == 'couple' and request.user2:
-            total_salary += request.user2.salary
-        max_housing_budget = round((total_salary * 10000 / 12) * request.housing_ratio / 10000)
-        
-        # 2. 전역 스캐닝: 조건에 맞는 모든 단지 로드
-        min_build_year = 0
-        if request.max_building_age > 0:
-            min_build_year = datetime.now().year - request.max_building_age
-
-        # 최근 12개월 거래만 집계 (연/월을 개월 수로 환산해 비교)
-        min_month_index = (now.year * 12 + now.month) - 12
-
-        # 집계와 IQR 처리는 조건별로 캐시된 결과를 쓴다 (읽기 전용 튜플)
-        all_complexes = get_complex_aggregates(
-            request.resident_type, request.min_area, request.max_area,
-            min_build_year, min_month_index,
-        )
-
-        # 3. 직선거리 기준 후보군 추출 (Fast Scan, 상위 50개 정밀 분석)
+        # 1. 전역 스캐닝: 조건에 맞는 모든 단지 → 예산·거리로 거른다
         # 커플 모드에서 두 직장의 중간점을 쓰면 중간 지점이 강·산이라 실제로는 양쪽 모두
         # 통근이 나쁜 곳이 상위로 올라온다. 각 직장까지의 실제 거리로 후보를 고른다.
-        workplaces = [(request.user1.workplace.lat, request.user1.workplace.lng)]
-        if request.mode == 'couple' and request.user2:
-            workplaces.append((request.user2.workplace.lat, request.user2.workplace.lng))
-        
         candidates = []
-        for row in all_complexes:
-            apt_name, dong_name, city_code = row[0], row[1], row[2]
-            avg_deposit, avg_rent, avg_area = int(row[3]), int(row[4]), row[5]
-            
-            # 월 주거비용 계산 (보유 자금이 있으면 대출 이자 모델 적용)
-            monthly_housing_cost = calculate_monthly_housing_cost(
-                avg_deposit, avg_rent, request.available_cash, request.resident_type
-            )
-            if max_housing_budget > 0 and monthly_housing_cost > max_housing_budget:
+        for row in _request_aggregates(request, now):
+            spot = _make_spot(row, request)
+            if spot is None:
+                continue  # 좌표 정보 없으면 제외
+            if max_housing_budget > 0 and spot['monthly_housing_cost'] > max_housing_budget:
                 continue
-
-            # 좌표 정보 획득 (동 좌표 기반)
-            dong_key = f"{city_code}_{dong_name}"
-            lat, lng = None, None
-            
-            if dong_key in DONG_COORDS:
-                coord = DONG_COORDS[dong_key]
-                lat, lng = coord['lat'], coord['lng']
-            else:
-                # 동 좌표가 없으면 구(city_code) 중심 좌표로 대체한다.
-                # 사전순 첫 동을 쓰던 방식은 구 경계 쪽으로 크게 치우쳐
-                # 통근 시간과 최근접역이 실제와 어긋났다.
-                center = DISTRICT_CENTERS.get(city_code)
-                if center:
-                    lat, lng = center['lat'], center['lng']
-            
-            # 미리 계산한 단지 좌표가 있으면 그것이 가장 정확하다 (조회 때 지오코딩 API 를 부르지 않아도 된다)
-            complex_key, coord_precise = None, False
-            pre = PRECOMPUTED.complex(city_code, dong_name, apt_name)
-            if pre:
-                complex_key = pre[0]
-                if pre[1] is not None and pre[2] is not None:
-                    lat, lng, coord_precise = pre[1], pre[2], True
-
-            if not lat:
-                continue # 여전히 좌표 정보 없으면 제외
-
-            dist_score, work_distances = candidate_distance_score(lat, lng, workplaces)
-            if max(work_distances) > 80: continue  # 어느 한쪽이라도 너무 멀면 제외 (수도권 광역 80km)
-
-            candidates.append({
-                "name": apt_name, "dong": dong_name, "city_code": city_code,
-                "lat": lat, "lng": lng, "monthly_housing_cost": monthly_housing_cost,
-                "dist_score": dist_score, "avg_deposit": avg_deposit, "avg_rent": avg_rent,
-                "avg_area": avg_area, "complex_key": complex_key, "coord_precise": coord_precise,
-            })
+            spot['dist_score'], work_distances = candidate_distance_score(spot['lat'], spot['lng'], workplaces)
+            if max(work_distances) > 80:
+                continue  # 어느 한쪽이라도 너무 멀면 제외 (수도권 광역 80km)
+            candidates.append(spot)
 
         # 직장에서 가까운 순으로 1차 후보군 선별
         candidates.sort(key=lambda x: x['dist_score'])
         top_candidates = candidates[:CANDIDATE_SCAN_LIMIT]
+        w_fixed, w_hidden = _preference_weights(request.preference)
 
-        results = []
-        base_transport_cost = 10 # 기본 교통비
-
-        # 성향 가중치 (1차 스크리닝과 최종 점수에 동일하게 적용)
-        w_fixed, w_hidden = 1.0, 1.0
-        if request.preference == 'money': w_fixed, w_hidden = 1.6, 0.4
-        elif request.preference == 'time': w_fixed, w_hidden = 0.4, 1.6
-
-        profiles = [request.user1]
-        if request.mode == 'couple' and request.user2:
-            profiles.append(request.user2)
-        depart_hhmm = [(snap_to_quarter(p.depart_morning), snap_to_quarter(p.depart_evening)) for p in profiles]
-        # 대중교통 사용자의 회사 근처 역 도보 시간은 요청마다 한 번만 구한다
-        work_station_walks = [
-            work_walks(w_lat, w_lng, STATIONS_DATA) if p.transport == 'public' else {}
-            for (w_lat, w_lng), p in zip(workplaces, profiles)
-        ]
-
-        def public_door_to_door(spot, index):
-            """대중교통 도어투도어 (분, 내역) 또는 None. 미리 계산한 데이터만 써서 API 호출이 없다."""
-            if profiles[index].transport != 'public':
-                return None
-            return door_to_door(PRECOMPUTED, spot.get('complex_key'), work_station_walks[index])
-
-        # 3-1. 1차 스크리닝: 외부 API 없이 거리 기반 추정으로 점수를 매겨 정밀 분석 대상을 좁힌다.
+        # 2. 1차 스크리닝: 외부 API 없이 거리 기반 추정으로 점수를 매겨 정밀 분석 대상을 좁힌다.
         # 후보 50곳을 모두 정밀 분석하면 지오코딩·경로 API를 요청당 최대 200회 호출하게 되어
         # 응답이 분 단위로 늘고 API 쿼터도 금방 소진된다.
         screened = []
         for spot in top_candidates:
             estimated_times = []
-            for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(zip(workplaces, profiles, depart_hhmm)):
-                d2d = public_door_to_door(spot, index)
+            for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(
+                    zip(workplaces, plan["profiles"], plan["depart_hhmm"])):
+                d2d = _public_door_to_door(plan, spot, index)
                 if d2d:
                     estimated_times.append(d2d[0])
                     continue
@@ -924,121 +1055,124 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
                 estimated_times.append((morning + evening) // 2)
             estimated_hidden = sum(
                 calculate_hidden_life_cost(profile.salary, minutes)
-                for profile, minutes in zip(profiles, estimated_times)
+                for profile, minutes in zip(plan["profiles"], estimated_times)
             )
-            estimated_fixed = spot['monthly_housing_cost'] + base_transport_cost
+            estimated_fixed = spot['monthly_housing_cost'] + BASE_TRANSPORT_COST
             screened.append((estimated_fixed * w_fixed + estimated_hidden * w_hidden, spot))
 
         screened.sort(key=lambda item: item[0])
         finalists = [spot for _, spot in screened[:PRECISE_ANALYSIS_LIMIT]]
 
-        # 3-2. 정밀 분석: 좁혀진 후보만 실제 좌표·경로 API로 계산한다.
-        def measure_commute(spot):
-            """한 후보의 정밀 좌표와 출퇴근 소요시간을 구한다 (후보 간 독립적이라 병렬 실행)."""
-            if not spot.get('coord_precise'):
-                precise_lat, precise_lng = get_precise_coordinates(CACHE_DB_PATH, spot['name'], spot['dong'], spot['city_code'])
-                # 단지 좌표를 못 얻으면 법정동·구 중심 좌표가 그대로 남는다.
-                # 클라이언트가 자체 좌표 보정을 할지 판단할 수 있게 구분해 둔다.
-                spot['coord_precise'] = bool(precise_lat and precise_lng)
-                if spot['coord_precise']:
-                    spot['lat'], spot['lng'] = precise_lat, precise_lng
-
-            times = []
-            details = []
-            for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(zip(workplaces, profiles, depart_hhmm)):
-                d2d = public_door_to_door(spot, index)
-                details.append(d2d[1] if d2d else None)
-                if d2d:
-                    # 전철 시간은 출근·퇴근 방향이 같다고 본다 (시간대별 차이는 다음 단계)
-                    times.append((d2d[0], d2d[0]))
-                    continue
-                # 출근·퇴근 모두 사용자가 고른 출발 시각 기준
-                morning, _ = get_kakao_commute(CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
-                                               profile.transport, departure_time=departure_stamp(now, am))
-                evening, _ = get_kakao_commute(CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
-                                               profile.transport, departure_time=departure_stamp(now, pm))
-                times.append((morning, evening))
-            spot['commute_details'] = details
-            return spot, times
-
-        with ThreadPoolExecutor(max_workers=min(PRECISE_ANALYSIS_WORKERS, max(1, len(finalists)))) as pool:
-            measured = list(pool.map(measure_commute, finalists))
-
-        for spot, commute_times in measured:
-            morning_time1, evening_time1 = commute_times[0]
-            avg_time1 = (morning_time1 + evening_time1) // 2
-
-            morning_time2, evening_time2, avg_time2 = 0, 0, 0
-            if len(commute_times) > 1:
-                morning_time2, evening_time2 = commute_times[1]
-                avg_time2 = (morning_time2 + evening_time2) // 2
-
-            # 기회비용 계산 (평균 시간 기준)
-            hidden_cost1 = calculate_hidden_life_cost(request.user1.salary, avg_time1)
-            hidden_cost2 = calculate_hidden_life_cost(request.user2.salary, avg_time2) if request.mode == 'couple' and request.user2 else 0
-            
-            # 성향 가중치 적용
-            fixed_monthly_exp = spot['monthly_housing_cost'] + base_transport_cost
-            total_hidden_life_cost = hidden_cost1 + hidden_cost2
-            
-            weighted_score = int(fixed_monthly_exp * w_fixed + total_hidden_life_cost * w_hidden)
-            total_opp_cost = fixed_monthly_exp + total_hidden_life_cost
-
-            nearest_stations = get_nearest_stations(spot['lat'], spot['lng'])
-            if request.resident_type == 'buy':
-                price_label = "매매"
-            else:
-                price_label = "전세" if spot['avg_rent'] == 0 else "월세"
-            results.append({
-                "name": spot['name'], "lat": spot['lat'], "lng": spot['lng'],
-                "coord_precise": spot['coord_precise'],
-                "nearest_stations": nearest_stations,
-                "dong": spot['dong'],
-                "total_cost": total_opp_cost,
-                "commute_time_1": avg_time1,
-                "commute_morning_1": morning_time1,
-                "commute_evening_1": evening_time1,
-                "commute_time_2": avg_time2,
-                "commute_morning_2": morning_time2,
-                "commute_evening_2": evening_time2,
-                # 대중교통 도어투도어 내역 (단지 근처 역, 회사 근처 역, 도보·탑승 분, 환승). 없으면 null
-                "commute_detail_1": spot['commute_details'][0],
-                "commute_detail_2": spot['commute_details'][1] if len(spot['commute_details']) > 1 else None,
-                "complexes": [{
-                    "name": spot['name'], "dong": spot['dong'], "rent_type": price_label,
-                    "display_price_label": price_label,
-                    "display_price_value": (
-                        f"{format_price_kr(spot['avg_deposit'])} / 월 {spot['avg_rent']:,}만"
-                        if spot['avg_rent'] > 0 else format_price_kr(spot['avg_deposit'])
-                    ),
-                    "fixed_monthly_exp": fixed_monthly_exp,
-                    "hidden_life_cost": total_hidden_life_cost,
-                    "total_opp_cost": total_opp_cost,
-                    "avg_area": spot['avg_area'],
-                    "loan_amount": max(0, spot['avg_deposit'] - request.available_cash) if request.available_cash > 0 else 0,
-                    "loan_monthly": round(
-                        max(0, spot['avg_deposit'] - request.available_cash)
-                        * (MORTGAGE_RATE if request.resident_type == 'buy' else JEONSE_LOAN_RATE) / 12
-                    ) if request.available_cash > 0 else 0,
-                }],
-                "score": weighted_score
-            })
+        # 3. 정밀 분석: 좁혀진 후보만 실제 좌표·경로 API로 계산한다.
+        results = [_build_result(spot, times, request) for spot, times in _measure_all(plan, finalists, now)]
 
         # 최종 가성비 순으로 정렬 (같은 동이 결과를 독점하지 않도록 추려냄)
         results.sort(key=lambda x: x['score'])
         final_results = diversify_results(results)
-        add_morning_slots(final_results, workplaces, profiles, depart_hhmm, now)
-        return {
-            "results": final_results,
-            "meta": {
-                # 카카오 REST 키가 없으면 소요시간·좌표가 모두 추정값이므로 클라이언트가 그대로 안내한다
-                "realtime_routing": is_realtime_routing_available(),
-                "resident_type": request.resident_type,
-            },
-        }
+        add_morning_slots(final_results, workplaces, plan["profiles"], plan["depart_hhmm"], now)
+        return {"results": final_results, "meta": _response_meta(request)}
     except Exception:
         logger.exception("Optimize request failed")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+MAX_COMPARE_COMPLEXES = 5
+
+
+class ComplexRef(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    dong: str = Field(min_length=1, max_length=50)
+    city_code: str = Field(pattern=r"^\d{5}$")
+
+
+class CompareRequest(OptimizeRequest):
+    complexes: list[ComplexRef] = Field(min_length=1, max_length=MAX_COMPARE_COMPLEXES)
+
+
+@app.post("/api/compare")
+def compare_complexes(request: CompareRequest, http_request: Request):
+    """사용자가 고른 후보 단지(최대 5곳)를 같은 기준으로 나란히 비교한다.
+
+    추천과 같은 계산(시세·도어투도어·자차 출발 시각)을 쓰되, 예산·거리로 거르지 않는다.
+    예산을 넘는 단지는 빼지 않고 over_budget 으로 표시한다.
+    """
+    if not _check_optimize_rate_limit(_rate_limit_client_key(http_request)):
+        raise HTTPException(status_code=429, detail="Too many optimization requests. Please retry later.")
+    try:
+        now = datetime.now()
+        max_housing_budget = _monthly_budget(request)
+        plan = _commute_plan(request)
+
+        wanted, seen = [], set()
+        for ref in request.complexes:
+            key = (ref.name, ref.dong, ref.city_code)
+            if key not in seen:
+                seen.add(key)
+                wanted.append(key)
+        rows = {(r[0], r[1], str(r[2])): r for r in _request_aggregates(request, now) if (r[0], r[1], str(r[2])) in seen}
+
+        spots, missing = [], []
+        for name, dong, city_code in wanted:
+            row = rows.get((name, dong, city_code))
+            spot = _make_spot(row, request) if row else None
+            if spot is None:
+                # 조건(유형·면적·연식)에 맞는 최근 12개월 거래가 3건 미만이거나 위치를 모르는 단지
+                missing.append({"name": name, "dong": dong, "city_code": city_code})
+            else:
+                spots.append(spot)
+
+        results = [_build_result(spot, times, request) for spot, times in _measure_all(plan, spots, now)]
+        for item in results:
+            fixed = item["complexes"][0]["fixed_monthly_exp"] - BASE_TRANSPORT_COST
+            item["over_budget"] = max_housing_budget > 0 and fixed > max_housing_budget
+        # 점수(낮을수록 좋음) 순위를 붙이되 순서는 사용자가 고른 순서를 지킨다
+        for rank, item in enumerate(sorted(results, key=lambda x: x['score']), start=1):
+            item["rank"] = rank
+        add_morning_slots(results, plan["workplaces"], plan["profiles"], plan["depart_hhmm"], now)
+        meta = _response_meta(request)
+        meta["monthly_budget"] = max_housing_budget
+        return {"results": results, "missing": missing, "meta": meta}
+    except Exception:
+        logger.exception("Compare request failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
+def _escape_like(text):
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@app.get("/api/complexes/search")
+def search_complexes(q: str = Query(min_length=2, max_length=50), limit: int = Query(default=15, ge=1, le=30)):
+    """단지 이름으로 검색 (최근 24개월 거래가 있는 단지). 거래가 많은 순."""
+    term = q.strip()
+    if len(term) < 2:
+        return []
+    now = datetime.now()
+    min_month_index = (now.year * 12 + now.month) - 24
+    pattern = f"%{_escape_like(term)}%"
+    query = """
+        SELECT apt_name, dong_name, city_code, SUM(n) AS deals FROM (
+            SELECT apt_name, dong_name, city_code, COUNT(*) AS n FROM rent_transactions
+            WHERE apt_name LIKE ? ESCAPE '\\' AND (deal_year * 12 + deal_month) >= ?
+            GROUP BY apt_name, dong_name, city_code
+            UNION ALL
+            SELECT apt_name, dong_name, city_code, COUNT(*) AS n FROM transactions
+            WHERE apt_name LIKE ? ESCAPE '\\' AND (deal_year * 12 + deal_month) >= ?
+            GROUP BY apt_name, dong_name, city_code
+        ) GROUP BY apt_name, dong_name, city_code
+        ORDER BY deals DESC, apt_name
+        LIMIT ?
+    """
+    conn = deal_store.connect(DB_PATH)
+    try:
+        rows = conn.execute(query, (pattern, min_month_index, pattern, min_month_index, limit)).fetchall()
+    finally:
+        conn.close()
+    return [
+        {"name": name, "dong": dong, "city_code": str(city_code),
+         "region": REGION_NAMES.get(str(city_code), ""), "deals": deals}
+        for name, dong, city_code, deals in rows
+    ]
 
 # --- Static Frontend Serving ---
 # mount("/")가 API 라우트 이후의 모든 경로를 처리하므로 별도 catchall 라우트는 불필요

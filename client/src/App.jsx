@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { Search, MapPin, Coins, Car, Bus, Loader2, ChevronDown, ExternalLink, Trophy, Zap, ShieldCheck, Settings2, X, HelpCircle, Home, AlertTriangle, ChevronLeft, ChevronRight, Coffee, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
+import { Scale, Search, MapPin, Coins, Car, Bus, Loader2, ChevronDown, ExternalLink, Trophy, Zap, ShieldCheck, Settings2, X, HelpCircle, Home, AlertTriangle, ChevronLeft, ChevronRight, Coffee, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
 import { useMap, addMarker, addOverlay, clearMarkers, drawPolyline, setBounds, getZoom, setZoom, geocodeAddress } from './lib/map';
 import { findNearestStations, isWithinCorrectionRange } from './lib/geo';
 import { RESIDENT_TYPES, getResidentTypeLabel, getTimeStatus, getBudgetStatus, getIncomeRatio, getNaverLandUrl } from './lib/housing';
@@ -12,6 +12,8 @@ import HelpModal from './components/HelpModal';
 import DepartTimePicker from './components/DepartTimePicker';
 import SlotHint from './components/SlotHint';
 import { DEFAULT_DEPART } from './lib/commute';
+import ComparePanel from './components/ComparePanel';
+import { addCandidate, complexId, MAX_COMPARE } from './lib/compare';
 
 const REQUEST_TIMEOUT_MS = 15000;
 // 진행 문구를 읽을 틈도 없이 넘어가지 않게 하는 순환 간격
@@ -58,6 +60,8 @@ function App() {
   const [realtimeRouting, setRealtimeRouting] = useState(null); // 서버가 실제 경로 API를 쓰는지 여부
   const [searchedResidentType, setSearchedResidentType] = useState(null); // 현재 결과가 어떤 주거 형태로 나온 것인지
   const [showHelp, setShowHelp] = useState(false);
+  const [showCompare, setShowCompare] = useState(false);
+  const [compareCandidates, setCompareCandidates] = useState([]); // 비교할 단지 {name, dong, city_code}
 
   const mapContainerRef = useRef(null);
   const markersRef = useRef([]);
@@ -201,29 +205,40 @@ function App() {
   const spotKeys = useMemo(() => buildUniqueKeys(results || [], (spot) => `${spot.name}|${spot.dong || ''}`), [results]);
   const complexKeys = useMemo(() => (results || []).map((spot) => buildUniqueKeys(spot.complexes, (apt) => `${apt.name}|${apt.dong || ''}`)), [results]);
 
-  const handleSearch = async () => {
-    setSearchError(null);
-    if (!inputs.user1.workplace) { setSearchError("나의 직장 위치를 선택해 주세요."); return; }
-    if (mode === 'couple' && !inputs.user2.workplace) { setSearchError("커플 모드에서는 배우자의 직장 위치도 선택해 주세요."); return; }
-    setLoading(true);
-    try {
-      const loc1 = inputs.user1.workplace;
-      const loc2 = mode === 'couple' ? inputs.user2.workplace : null;
-      setWorkplaceLocs({ user1: loc1, user2: loc2 });
-      const areaMap = { all: [33, 200], '10': [33, 66], '20': [66, 99], '30': [99, 132], '40': [132, 200] };
-      const [minArea, maxArea] = areaMap[roomType] || areaMap.all;
-      const payload = {
+  // 메인 화면 입력을 서버 요청 형식으로 바꾼다. 추천 검색과 후보 비교가 같은 조건을 쓴다.
+  const buildPayload = () => {
+    if (!inputs.user1.workplace) return { error: "나의 직장 위치를 선택해 주세요." };
+    if (mode === 'couple' && !inputs.user2.workplace) return { error: "커플 모드에서는 배우자의 직장 위치도 선택해 주세요." };
+    const loc1 = inputs.user1.workplace;
+    const loc2 = mode === 'couple' ? inputs.user2.workplace : null;
+    const areaMap = { all: [33, 200], '10': [33, 66], '20': [66, 99], '30': [99, 132], '40': [132, 200] };
+    const [minArea, maxArea] = areaMap[roomType] || areaMap.all;
+    const toProfile = (u, loc) => ({ workplace: loc, salary: u.salary, transport: u.transport, depart_morning: u.departMorning, depart_evening: u.departEvening });
+    return {
+      loc1, loc2,
+      payload: {
         mode,
         resident_type: residentType,
         housing_ratio: housingRatio,
         available_cash: availableCash,
         min_area: minArea,
-        max_area: maxArea, 
-        max_building_age: buildingAge, 
+        max_area: maxArea,
+        max_building_age: buildingAge,
         preference: preference,
-        user1: { workplace: loc1, salary: inputs.user1.salary, transport: inputs.user1.transport, depart_morning: inputs.user1.departMorning, depart_evening: inputs.user1.departEvening },
-        user2: loc2 ? { workplace: loc2, salary: inputs.user2.salary, transport: inputs.user2.transport, depart_morning: inputs.user2.departMorning, depart_evening: inputs.user2.departEvening } : null
-      };
+        user1: toProfile(inputs.user1, loc1),
+        user2: loc2 ? toProfile(inputs.user2, loc2) : null,
+      },
+    };
+  };
+
+  const handleSearch = async () => {
+    setSearchError(null);
+    const built = buildPayload();
+    if (built.error) { setSearchError(built.error); return; }
+    setLoading(true);
+    try {
+      const { loc1, loc2, payload } = built;
+      setWorkplaceLocs({ user1: loc1, user2: loc2 });
 
       // 진행 문구는 안내일 뿐이라 요청을 늦추지 않는다. 요청은 바로 보내고 문구만 응답을 기다리는 동안 순환시킨다.
       startLoadingMessages([
@@ -511,6 +526,7 @@ function App() {
                 </div>
               )}
               <button onClick={handleSearch} disabled={loading || !isReady} className="w-full bg-gray-900 hover:bg-black text-white font-black py-4 rounded-xl shadow-xl active:scale-[0.98] flex items-center justify-center space-x-2 transition-all">{loading ? <Loader2 className="animate-spin" size={20} /> : <Search size={20} strokeWidth={3} />}<span>스마트 주거 탐색 시작</span></button>
+              <button onClick={() => setShowCompare(true)} className="w-full bg-white border border-gray-200 hover:border-blue-300 text-gray-800 font-black py-3 rounded-xl flex items-center justify-center space-x-2 transition-all"><Scale size={18} /><span>후보 단지 비교{compareCandidates.length > 0 ? ` (${compareCandidates.length})` : ''}</span></button>
             </div>
             )}
           </div>
@@ -592,6 +608,17 @@ function App() {
                     {expandedSpotIndex === i && (
                       <div className="px-4 pb-4 animate-in slide-in-from-top-4 duration-500">
                         <div className="h-px bg-gray-100 mb-3" />
+                        {spot.city_code && (() => {
+                          const candidate = { name: spot.name, dong: spot.dong, city_code: spot.city_code };
+                          const added = compareCandidates.some((c) => complexId(c) === complexId(candidate));
+                          const full = !added && compareCandidates.length >= MAX_COMPARE;
+                          return (
+                            <button onClick={() => setCompareCandidates((list) => addCandidate(list, candidate))} disabled={added || full}
+                              className="mb-3 inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1 text-[11px] font-black text-gray-600 hover:border-blue-300 disabled:opacity-50">
+                              <Scale size={12} />{added ? '비교에 담김' : full ? `비교는 ${MAX_COMPARE}곳까지` : '비교 담기'}
+                            </button>
+                          );
+                        })()}
                         {spot.complexes.length > 1 && (
                           <div className="space-y-1.5 mb-3">
                             <div className="text-[9px] font-black text-gray-400 uppercase tracking-widest px-1">같은 역세권 다른 단지</div>
@@ -714,6 +741,8 @@ function App() {
       </button>
 
       <HelpModal isOpen={showHelp} onClose={() => setShowHelp(false)} />
+      <ComparePanel isOpen={showCompare} onClose={() => setShowCompare(false)} apiBaseUrl={API_BASE_URL} fetchWithTimeout={fetchWithTimeout}
+        buildPayload={buildPayload} candidates={compareCandidates} setCandidates={setCompareCandidates} mode={mode} />
     </div>
   );
 }
