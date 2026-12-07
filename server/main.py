@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
+from lib import deal_store
 from lib.kakao_api import (get_kakao_commute, get_precise_coordinates,
                            is_realtime_routing_available, estimate_commute)
 
@@ -204,7 +205,7 @@ def _rent_table_has_contract_type():
     수집기 스키마 확장 이전에 만들어진 DB에서도 동작해야 하므로 런타임에 확인한다.
     """
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         try:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(rent_transactions)")}
         finally:
@@ -404,7 +405,7 @@ def _query_complex_rows(resident_type, min_area, max_area, min_build_year, min_m
     if min_build_year > 0:
         params.append(min_build_year)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = deal_store.connect(DB_PATH)
     try:
         return conn.execute(raw_query, params).fetchall()
     finally:
@@ -497,7 +498,7 @@ def get_collected_period(table, city_code=None):
     호출자가 구분할 수 있어야 한다.
     """
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         try:
             where, params = "", []
             if city_code:
@@ -522,7 +523,7 @@ def get_collected_period(table, city_code=None):
 def is_month_collected(table, city_code, year, month):
     """해당 지역·월이 수집된 적 있는지 (0건 응답의 의미를 구분하기 위함)"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         try:
             row = conn.execute(
                 f"SELECT 1 FROM {table} WHERE city_code = ? AND deal_year = ? AND deal_month = ? LIMIT 1",
@@ -609,7 +610,7 @@ def get_transaction_stats(
         year = year or now.year
         month = month or now.month
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         try:
             cursor = conn.cursor()
 
@@ -687,7 +688,7 @@ def get_new_highs(
     if not os.path.exists(DB_PATH):
         raise HTTPException(status_code=404, detail="DB not found")
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         try:
             cursor = conn.cursor()
             # 이전 최고가는 거래일이 더 이른 거래에서 찾는다. id는 수집 순서일 뿐이라

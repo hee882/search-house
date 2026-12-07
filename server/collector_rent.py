@@ -9,6 +9,7 @@ from urllib3.util.retry import Retry
 from datetime import datetime
 from dotenv import load_dotenv
 
+from lib import deal_store
 from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
 
 load_dotenv()
@@ -35,7 +36,7 @@ EXTRA_COLUMNS = {
 }
 
 def ensure_table():
-    conn = sqlite3.connect(DB_PATH)
+    conn = deal_store.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS rent_transactions (
@@ -106,7 +107,7 @@ def fetch_and_save_rent(city_code, deal_ymd):
         if not item_list:
             break
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         cursor = conn.cursor()
 
         for item in item_list:
@@ -188,7 +189,47 @@ def recent_months(count):
     return months
 
 
-def run_collector(target_month=None, months=3):
+def months_missing_contract_type(limit=2):
+    """계약구분(신규/갱신) 없이 저장된 거래가 절반을 넘는 달을 최근 달부터 limit개 돌려준다.
+
+    계약구분 컬럼은 수집 도중에 추가돼서, 그 전에 받은 달은 값이 비어 있다. 최근 몇 달만 다시
+    받는 기본 수집으로는 영영 채워지지 않으므로 매일 수집에 몇 달씩 끼워 넣어 천천히 채운다.
+    """
+    if limit <= 0:
+        return []
+    try:
+        conn = deal_store.connect(DB_PATH)
+        try:
+            rows = conn.execute(
+                """
+                SELECT deal_year * 100 + deal_month AS ym
+                FROM rent_transactions
+                GROUP BY ym
+                HAVING SUM(contract_type IS NULL) * 2 > COUNT(*)
+                ORDER BY ym DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [str(ym) for (ym,) in rows]
+
+
+def plan_target_months(target_month, months, backfill=2):
+    """이번 실행에서 받을 달 목록. 지정한 달이 있으면 그 달만, 없으면 최근 달 + 계약구분 보충 달."""
+    if target_month:
+        return [target_month]
+    planned = recent_months(months)
+    for ym in months_missing_contract_type(limit=backfill):
+        if ym not in planned:
+            planned.append(ym)
+    return planned
+
+
+def run_collector(target_month=None, months=3, backfill=2):
     """수집을 실행하고 종료 코드를 돌려준다 (0: 전부 성공, 1: 실패 있음)."""
     if not API_KEY:
         print("Error: DATA_API_KEY not found in environment.")
@@ -200,7 +241,8 @@ def run_collector(target_month=None, months=3):
         regions = json.load(f)
 
     # 전월세 신고도 계약 후 30일까지 들어오므로 당월만 받으면 후반 신고분을 놓친다.
-    target_months = [target_month] if target_month else recent_months(months)
+    # 계약구분이 비어 있는 예전 달도 매일 backfill 개씩 다시 받아 채운다.
+    target_months = plan_target_months(target_month, months, backfill)
 
     print(f"Starting Rent data collection for {', '.join(target_months)}...")
 
@@ -236,7 +278,7 @@ def run_collector(target_month=None, months=3):
         # WAL 모드에서는 변경분이 -wal 파일에 남을 수 있다.
         # CI가 커밋하는 것은 DB 본체뿐이므로 종료 전에 합쳐준다.
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = deal_store.connect(DB_PATH)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.close()
         except Exception as e:
@@ -254,9 +296,11 @@ def main(argv=None):
     parser.add_argument("--month", type=str, help="The target month in YYYYMM format. Defaults to recent months.")
     parser.add_argument("--months", type=int, default=3,
                         help="How many recent months to re-collect when --month is omitted (default 3).")
+    parser.add_argument("--backfill", type=int, default=2,
+                        help="계약구분이 비어 있는 예전 달을 이번 실행에 몇 달 더 받을지 (기본 2, 0이면 끔).")
     args = parser.parse_args(argv)
 
-    return run_collector(target_month=args.month, months=args.months)
+    return run_collector(target_month=args.month, months=args.months, backfill=args.backfill)
 
 
 if __name__ == "__main__":
