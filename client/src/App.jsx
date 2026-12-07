@@ -9,6 +9,9 @@ import { buildUniqueKeys } from './lib/keys';
 import { useIsMobile } from './lib/useIsMobile';
 import StationSearch from './components/StationSearch';
 import HelpModal from './components/HelpModal';
+import DepartTimePicker from './components/DepartTimePicker';
+import SlotHint from './components/SlotHint';
+import { DEFAULT_DEPART } from './lib/commute';
 
 const REQUEST_TIMEOUT_MS = 15000;
 // 진행 문구를 읽을 틈도 없이 넘어가지 않게 하는 순환 간격
@@ -37,8 +40,8 @@ function App() {
   const [preference, setPreference] = useState('balance'); // 'money', 'balance', 'time'
   const [inputsCollapsed, setInputsCollapsed] = useState(false);
   const [inputs, setInputs] = useState({
-    user1: { workplace: null, salary: 4000, transport: 'public' },
-    user2: { workplace: null, salary: 4000, transport: 'public' }
+    user1: { workplace: null, salary: 4000, transport: 'public', departMorning: DEFAULT_DEPART.morning, departEvening: DEFAULT_DEPART.evening },
+    user2: { workplace: null, salary: 4000, transport: 'public', departMorning: DEFAULT_DEPART.morning, departEvening: DEFAULT_DEPART.evening }
   });
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState("");
@@ -218,15 +221,15 @@ function App() {
         max_area: maxArea, 
         max_building_age: buildingAge, 
         preference: preference,
-        user1: { workplace: loc1, salary: inputs.user1.salary, transport: inputs.user1.transport }, 
-        user2: loc2 ? { workplace: loc2, salary: inputs.user2.salary, transport: inputs.user2.transport } : null 
+        user1: { workplace: loc1, salary: inputs.user1.salary, transport: inputs.user1.transport, depart_morning: inputs.user1.departMorning, depart_evening: inputs.user1.departEvening },
+        user2: loc2 ? { workplace: loc2, salary: inputs.user2.salary, transport: inputs.user2.transport, depart_morning: inputs.user2.departMorning, depart_evening: inputs.user2.departEvening } : null
       };
 
       // 진행 문구는 안내일 뿐이라 요청을 늦추지 않는다. 요청은 바로 보내고 문구만 응답을 기다리는 동안 순환시킨다.
       startLoadingMessages([
         "수도권 3만 개 단지 실거래 데이터 필터링 중...",
         `${inputs.user1.salary}만원 연봉 기반 최적 예산 구간 산출 완료`,
-        "08:00 출근 피크 실시간 교통망 시뮬레이션 중...",
+        `${inputs.user1.departMorning} 출발 기준 출근길 교통 시뮬레이션 중...`,
         "기회비용 및 피로도 가중치 랭킹 산출 중...",
       ]);
       const response = await fetchWithTimeout(`${API_BASE_URL}/api/optimize`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, 30000);
@@ -397,6 +400,7 @@ function App() {
                     </div>
                   </div>
                 </div>
+                <DepartTimePicker who="내" morning={inputs.user1.departMorning} evening={inputs.user1.departEvening} onChange={({ morning, evening }) => setInputs({...inputs, user1: {...inputs.user1, departMorning: morning, departEvening: evening}})} />
               </div>
               {mode === 'couple' && (
                 <div className="space-y-3 pt-3 border-t border-gray-100 animate-in fade-in">
@@ -417,6 +421,7 @@ function App() {
                       </div>
                     </div>
                   </div>
+                  <DepartTimePicker who="배우자" accent="pink" morning={inputs.user2.departMorning} evening={inputs.user2.departEvening} onChange={({ morning, evening }) => setInputs({...inputs, user2: {...inputs.user2, departMorning: morning, departEvening: evening}})} />
                 </div>
               )}
               <div className="space-y-1.5">
@@ -490,8 +495,8 @@ function App() {
                 <div className="flex-1 space-y-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">준공</div><div className="flex bg-gray-100 rounded-xl p-0.5 gap-0.5">{[[0, '전체'], [5, '5년'], [10, '10년'], [20, '20년']].map(([val, label]) => (<button key={val} onClick={() => setBuildingAge(val)} className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${buildingAge === val ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>{label}</button>))}</div></div>
               </div>
               <div className="pt-1 px-1"><p className="text-[9px] font-black text-gray-300">{usesCarRouting && realtimeRouting !== false
-                  ? '※ 카카오 길찾기 API 08:00 도착 / 18:00 출발 실시간 교통 반영'
-                  : '※ 소요시간은 거리·출근 시간대 기반 추정치입니다 (08:00 도착 / 18:00 출발 기준)'}</p></div>
+                  ? '※ 카카오 길찾기 API로 고른 출발 시각(다음 주 월요일)의 교통 예측 반영'
+                  : '※ 소요시간은 거리와 고른 출발 시간대 기반 추정치입니다'}</p></div>
               {results && searchedResidentType && searchedResidentType !== residentType && (
                 <div className="rounded-xl border border-amber-100 bg-amber-50 p-3" role="status">
                   <p className="text-[11px] font-bold text-amber-700">
@@ -580,6 +585,8 @@ function App() {
                             <ChevronDown size={14} className={`text-gray-300 transition-transform ${expandedSpotIndex === i ? 'rotate-180' : ''}`} />
                           </div>
                         </div>
+                        <SlotHint slots={spot.commute_slots_1} selected={inputs.user1.departMorning} label={mode === 'couple' ? '나 출근' : '출근'} />
+                        {mode === 'couple' && <SlotHint slots={spot.commute_slots_2} selected={inputs.user2.departMorning} label="짝 출근" />}
                       </div>
                     </button>
                     {expandedSpotIndex === i && (
@@ -694,6 +701,8 @@ function App() {
                   <div className="bg-gray-50 px-2.5 py-1 rounded-lg text-[10px] font-black text-gray-500">지출 {topApt?.fixed_monthly_exp}만</div>
                   <div className="ml-auto flex items-center gap-1 text-blue-500 font-black text-[11px]">상세보기 <ChevronRight size={14} /></div>
                 </div>
+                <SlotHint slots={spot.commute_slots_1} selected={inputs.user1.departMorning} label={mode === 'couple' ? '나 출근' : '출근'} />
+                {mode === 'couple' && <SlotHint slots={spot.commute_slots_2} selected={inputs.user2.departMorning} label="짝 출근" />}
               </div>
             );
           })}
