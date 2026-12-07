@@ -37,6 +37,13 @@ jobs:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
         run: python server/build_walk_times.py
 
+      # 역→역 시간은 30일마다 다시 만들고, 카카오 대중교통 길찾기 50쌍으로 대조한다(키 없으면 대조 생략).
+      - name: Compute station-to-station transit times
+        if: ${{ !cancelled() }}
+        env:
+          KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+        run: python server/build_transit_times.py
+
       - name: Commit and push precomputed data
         if: ${{ !cancelled() }}
         env:
@@ -49,7 +56,7 @@ jobs:
             echo "No precomputed changes to commit."
             exit 0
           fi
-          git commit -m "chore: [자동] 단지 좌표·도보 시간 갱신 [skip ci]"
+          git commit -m "chore: [자동] 단지 좌표·도보·역간 시간 갱신 [skip ci]"
           for attempt in 1 2 3 4 5; do
             if git pull --rebase --autostash origin "$TARGET_BRANCH" \
                 && git push origin "HEAD:$TARGET_BRANCH"; then

@@ -1,0 +1,179 @@
+"""수도권 전철 역→역 소요시간을 미리 계산해 precomputed.db 의 station_times 에 저장하고,
+카카오 대중교통 API 로 표본 50쌍을 대조한다 (설계 1단계: 도어투도어의 '역→역' 구간).
+
+사용:
+  python server/build_transit_times.py            # 30일이 지났으면 다시 계산 + 대조
+  python server/build_transit_times.py --force    # 바로 다시 계산
+  python server/build_transit_times.py --validate-only
+"""
+import argparse
+import json
+import os
+import random
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+
+import requests
+from dotenv import load_dotenv
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib.transit import (normalize_station_name, overpass_routes_query, parse_routes,  # noqa: E402
+                         build_graph, times_from)
+
+load_dotenv()
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+PRECOMPUTED_DB_PATH = os.getenv("PRECOMPUTED_DB_PATH") or os.path.join(BASE, "data", "precomputed.db")
+STATIONS_PATH = os.path.join(BASE, "data", "stations.json")
+OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+KAKAO_TRANSIT_URL = "https://dapi.kakao.com/v2/routing/publictraffic"
+CAPITAL_BBOX = (36.9, 126.3, 38.2, 127.9)  # 남, 서, 북, 동
+REFRESH_DAYS = 30
+SAMPLE_PAIRS = 50
+PASS_MARGIN_MIN = 5      # 설계 기준: 오차 5분 이내
+PASS_TARGET_SHARE = 0.8  # 설계 기준: 80% 이상
+
+
+def ensure_schema(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS station_times (
+            from_station TEXT NOT NULL,
+            to_station TEXT NOT NULL,
+            minutes REAL NOT NULL,
+            transfers INTEGER NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (from_station, to_station)
+        );
+        CREATE TABLE IF NOT EXISTS transit_validation (
+            checked_at TEXT NOT NULL,
+            from_station TEXT NOT NULL,
+            to_station TEXT NOT NULL,
+            graph_minutes REAL NOT NULL,
+            kakao_minutes REAL NOT NULL,
+            PRIMARY KEY (checked_at, from_station, to_station)
+        );
+        """
+    )
+
+
+def load_stations():
+    with open(STATIONS_PATH, encoding="utf-8") as f:
+        stations = json.load(f)
+    by_name = {}
+    for st in stations:
+        by_name.setdefault(normalize_station_name(st["name"]), st)
+    return by_name
+
+
+def is_fresh(conn, now, refresh_days=REFRESH_DAYS):
+    row = conn.execute("SELECT MIN(updated_at) FROM station_times").fetchone()
+    return bool(row and row[0] and row[0] >= (now - timedelta(days=refresh_days)).isoformat(timespec="seconds"))
+
+
+def fetch_routes(session=None):
+    session = session or requests.Session()
+    res = session.post(OVERPASS_URL, data={"data": overpass_routes_query(CAPITAL_BBOX)}, timeout=300)
+    res.raise_for_status()
+    return res.json()
+
+
+def write_station_times(conn, adj, by_station, now):
+    stamp = now.isoformat(timespec="seconds")
+    conn.execute("DELETE FROM station_times")
+    rows = 0
+    for origin in sorted(by_station):
+        for dest, (minutes, transfers) in times_from(adj, by_station, origin).items():
+            conn.execute("INSERT INTO station_times VALUES (?, ?, ?, ?, ?)",
+                         (origin, dest, round(minutes, 1), transfers, stamp))
+            rows += 1
+    conn.commit()
+    return rows
+
+
+def sample_pairs(conn, count=SAMPLE_PAIRS, seed=None):
+    """대조할 역 쌍: 출퇴근 거리대(15~90분)에서 무작위로."""
+    rows = conn.execute(
+        "SELECT from_station, to_station, minutes FROM station_times WHERE minutes BETWEEN 15 AND 90"
+    ).fetchall()
+    rng = random.Random(seed)
+    return rng.sample(rows, min(count, len(rows)))
+
+
+def kakao_transit_minutes(session, api_key, origin, dest):
+    """카카오 대중교통 경로 조회의 첫 경로 총 소요시간(분). 실패하면 None."""
+    res = session.get(
+        KAKAO_TRANSIT_URL,
+        headers={"Authorization": f"KakaoAK {api_key.strip()}"},
+        params={"start_x": origin["lng"], "start_y": origin["lat"], "end_x": dest["lng"], "end_y": dest["lat"]},
+        timeout=10,
+    )
+    if res.status_code != 200:
+        return None
+    routes = res.json().get("routes") or []
+    if not routes:
+        return None
+    seconds = (routes[0].get("properties") or {}).get("totalTime")
+    return seconds / 60 if isinstance(seconds, (int, float)) else None
+
+
+def summarize(results):
+    """results: [(graph_min, kakao_min)] → (대조 수, 5분 안 비율, 평균 오차)."""
+    if not results:
+        return 0, 0.0, 0.0
+    errors = [abs(g - k) for g, k in results]
+    within = sum(e <= PASS_MARGIN_MIN for e in errors) / len(errors)
+    return len(results), within, sum(errors) / len(errors)
+
+
+def validate(conn, stations_by_name, api_key, now, session=None, seed=None, pause=0.2):
+    if not api_key:
+        print("KAKAO_REST_API_KEY 가 없어 대조를 건너뜁니다.")
+        return None
+    session = session or requests.Session()
+    stamp = now.isoformat(timespec="seconds")
+    results = []
+    for origin, dest, graph_min in sample_pairs(conn, seed=seed):
+        kakao_min = kakao_transit_minutes(session, api_key, stations_by_name[origin], stations_by_name[dest])
+        if kakao_min is None:
+            continue
+        conn.execute("INSERT OR REPLACE INTO transit_validation VALUES (?, ?, ?, ?, ?)",
+                     (stamp, origin, dest, graph_min, round(kakao_min, 1)))
+        results.append((graph_min, kakao_min))
+        time.sleep(pause)
+    conn.commit()
+    count, within, mean_err = summarize(results)
+    verdict = "통과" if count and within >= PASS_TARGET_SHARE else "미달"
+    print(f"대조 {count}쌍: 5분 안 {within:.0%}, 평균 오차 {mean_err:.1f}분 → 기준(80%) {verdict}")
+    return count, within, mean_err
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="역→역 소요시간 미리 계산 + 카카오 대조")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--validate-only", action="store_true")
+    args = parser.parse_args(argv)
+
+    now = datetime.now()
+    stations_by_name = load_stations()
+    conn = sqlite3.connect(PRECOMPUTED_DB_PATH)
+    try:
+        ensure_schema(conn)
+        if not args.validate_only:
+            if is_fresh(conn, now) and not args.force:
+                print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
+                return 0
+            routes = parse_routes(fetch_routes(), set(stations_by_name))
+            adj, by_station = build_graph(routes)
+            rows = write_station_times(conn, adj, by_station, now)
+            print(f"노선 {len(routes)}개, 역 {len(by_station)}곳, 역→역 {rows}건 저장")
+        validate(conn, stations_by_name, os.getenv("KAKAO_REST_API_KEY"), now)
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

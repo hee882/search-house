@@ -19,7 +19,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
-          python -m py_compile server/main.py server/lib/kakao_api.py server/lib/molit_response.py server/lib/deal_store.py server/lib/walk.py server/collector.py server/collector_rent.py server/build_walk_times.py
+          python -m py_compile server/main.py server/lib/kakao_api.py server/lib/molit_response.py server/lib/deal_store.py server/lib/walk.py server/lib/transit.py server/lib/precomputed.py server/collector.py server/collector_rent.py server/build_walk_times.py server/build_transit_times.py
           python -m unittest discover -s tests -v
 
   frontend:

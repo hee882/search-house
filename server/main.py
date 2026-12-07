@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from lib import deal_store
+from lib.precomputed import PrecomputedStore, door_to_door, work_walks
 from lib.kakao_api import (get_kakao_commute, get_precise_coordinates,
                            is_realtime_routing_available, estimate_commute)
 
@@ -171,12 +172,15 @@ DB_PATH = os.path.join(BASE_DIR, "server", "data", "search_house.db")
 # 좌표·통근 캐시는 실거래 DB와 다른 파일에 쓴다. 실거래 DB는 CI가 매일 자동 커밋하는 추적 파일이라
 # 서버를 띄우거나 테스트만 돌려도 내용이 바뀌면 곧바로 충돌 원인이 된다.
 CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or os.path.join(BASE_DIR, "server", "data", "runtime_cache.db")
+# 매일 밤 워크플로가 채우는 단지 좌표·도보·역→역 시간 (없으면 기존 추정치로 동작)
+PRECOMPUTED_DB_PATH = os.getenv("PRECOMPUTED_DB_PATH") or os.path.join(BASE_DIR, "server", "data", "precomputed.db")
 STATIONS_PATH = os.path.join(BASE_DIR, "server", "data", "stations.json")
 DONG_COORDS_PATH = os.path.join(BASE_DIR, "server", "data", "dong_coordinates.json")
 FRONTEND_DIST = os.path.join(BASE_DIR, "client", "dist")
 
 # --- Global Data ---
 STATIONS_DATA = []
+PRECOMPUTED = PrecomputedStore(PRECOMPUTED_DB_PATH)
 DONG_COORDS = {}
 DISTRICT_CENTERS = {}  # city_code -> 구 내 동 좌표의 평균(대표 좌표)
 RENT_HAS_CONTRACT_TYPE = False  # 수집기가 계약구분(신규/갱신)을 저장하기 시작했는지
@@ -855,6 +859,14 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
                 if center:
                     lat, lng = center['lat'], center['lng']
             
+            # 미리 계산한 단지 좌표가 있으면 그것이 가장 정확하다 (조회 때 지오코딩 API 를 부르지 않아도 된다)
+            complex_key, coord_precise = None, False
+            pre = PRECOMPUTED.complex(city_code, dong_name, apt_name)
+            if pre:
+                complex_key = pre[0]
+                if pre[1] is not None and pre[2] is not None:
+                    lat, lng, coord_precise = pre[1], pre[2], True
+
             if not lat:
                 continue # 여전히 좌표 정보 없으면 제외
 
@@ -865,7 +877,7 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
                 "name": apt_name, "dong": dong_name, "city_code": city_code,
                 "lat": lat, "lng": lng, "monthly_housing_cost": monthly_housing_cost,
                 "dist_score": dist_score, "avg_deposit": avg_deposit, "avg_rent": avg_rent,
-                "avg_area": avg_area
+                "avg_area": avg_area, "complex_key": complex_key, "coord_precise": coord_precise,
             })
 
         # 직장에서 가까운 순으로 1차 후보군 선별
@@ -884,6 +896,17 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
         if request.mode == 'couple' and request.user2:
             profiles.append(request.user2)
         depart_hhmm = [(snap_to_quarter(p.depart_morning), snap_to_quarter(p.depart_evening)) for p in profiles]
+        # 대중교통 사용자의 회사 근처 역 도보 시간은 요청마다 한 번만 구한다
+        work_station_walks = [
+            work_walks(w_lat, w_lng, STATIONS_DATA) if p.transport == 'public' else {}
+            for (w_lat, w_lng), p in zip(workplaces, profiles)
+        ]
+
+        def public_door_to_door(spot, index):
+            """대중교통 도어투도어 (분, 내역) 또는 None. 미리 계산한 데이터만 써서 API 호출이 없다."""
+            if profiles[index].transport != 'public':
+                return None
+            return door_to_door(PRECOMPUTED, spot.get('complex_key'), work_station_walks[index])
 
         # 3-1. 1차 스크리닝: 외부 API 없이 거리 기반 추정으로 점수를 매겨 정밀 분석 대상을 좁힌다.
         # 후보 50곳을 모두 정밀 분석하면 지오코딩·경로 API를 요청당 최대 200회 호출하게 되어
@@ -891,7 +914,11 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
         screened = []
         for spot in top_candidates:
             estimated_times = []
-            for (w_lat, w_lng), profile, (am, pm) in zip(workplaces, profiles, depart_hhmm):
+            for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(zip(workplaces, profiles, depart_hhmm)):
+                d2d = public_door_to_door(spot, index)
+                if d2d:
+                    estimated_times.append(d2d[0])
+                    continue
                 morning, _ = estimate_commute(spot['lat'], spot['lng'], w_lat, w_lng, profile.transport, int(am[:2]))
                 evening, _ = estimate_commute(w_lat, w_lng, spot['lat'], spot['lng'], profile.transport, int(pm[:2]))
                 estimated_times.append((morning + evening) // 2)
@@ -908,21 +935,30 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
         # 3-2. 정밀 분석: 좁혀진 후보만 실제 좌표·경로 API로 계산한다.
         def measure_commute(spot):
             """한 후보의 정밀 좌표와 출퇴근 소요시간을 구한다 (후보 간 독립적이라 병렬 실행)."""
-            precise_lat, precise_lng = get_precise_coordinates(CACHE_DB_PATH, spot['name'], spot['dong'], spot['city_code'])
-            # 단지 좌표를 못 얻으면 법정동·구 중심 좌표가 그대로 남는다.
-            # 클라이언트가 자체 좌표 보정을 할지 판단할 수 있게 구분해 둔다.
-            spot['coord_precise'] = bool(precise_lat and precise_lng)
-            if spot['coord_precise']:
-                spot['lat'], spot['lng'] = precise_lat, precise_lng
+            if not spot.get('coord_precise'):
+                precise_lat, precise_lng = get_precise_coordinates(CACHE_DB_PATH, spot['name'], spot['dong'], spot['city_code'])
+                # 단지 좌표를 못 얻으면 법정동·구 중심 좌표가 그대로 남는다.
+                # 클라이언트가 자체 좌표 보정을 할지 판단할 수 있게 구분해 둔다.
+                spot['coord_precise'] = bool(precise_lat and precise_lng)
+                if spot['coord_precise']:
+                    spot['lat'], spot['lng'] = precise_lat, precise_lng
 
             times = []
-            for (w_lat, w_lng), profile, (am, pm) in zip(workplaces, profiles, depart_hhmm):
+            details = []
+            for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(zip(workplaces, profiles, depart_hhmm)):
+                d2d = public_door_to_door(spot, index)
+                details.append(d2d[1] if d2d else None)
+                if d2d:
+                    # 전철 시간은 출근·퇴근 방향이 같다고 본다 (시간대별 차이는 다음 단계)
+                    times.append((d2d[0], d2d[0]))
+                    continue
                 # 출근·퇴근 모두 사용자가 고른 출발 시각 기준
                 morning, _ = get_kakao_commute(CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
                                                profile.transport, departure_time=departure_stamp(now, am))
                 evening, _ = get_kakao_commute(CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
                                                profile.transport, departure_time=departure_stamp(now, pm))
                 times.append((morning, evening))
+            spot['commute_details'] = details
             return spot, times
 
         with ThreadPoolExecutor(max_workers=min(PRECISE_ANALYSIS_WORKERS, max(1, len(finalists)))) as pool:
@@ -965,6 +1001,9 @@ def optimize_location(request: OptimizeRequest, http_request: Request):
                 "commute_time_2": avg_time2,
                 "commute_morning_2": morning_time2,
                 "commute_evening_2": evening_time2,
+                # 대중교통 도어투도어 내역 (단지 근처 역, 회사 근처 역, 도보·탑승 분, 환승). 없으면 null
+                "commute_detail_1": spot['commute_details'][0],
+                "commute_detail_2": spot['commute_details'][1] if len(spot['commute_details']) > 1 else None,
                 "complexes": [{
                     "name": spot['name'], "dong": spot['dong'], "rent_type": price_label,
                     "display_price_label": price_label,

@@ -1,0 +1,144 @@
+"""수도권 전철 역→역 그래프 (설계 1단계)."""
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER_DIR = ROOT / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import build_transit_times as btt
+from lib import transit
+
+# 가-나-다 (2호선, 동서), 다-라 (신분당선, 남북). 위도/경도 0.01도 ≈ 1km 안팎.
+KNOWN = {"가", "나", "다", "라"}
+
+
+def node(nid, name, lat, lng):
+    return {"type": "node", "id": nid, "lat": lat, "lon": lng, "tags": {"name": name}}
+
+
+def rel(rid, name, refs, role="stop"):
+    return {"type": "relation", "id": rid, "tags": {"name": name, "route": "subway"},
+            "members": [{"type": "node", "ref": r, "role": role} for r in refs]}
+
+
+def sample_overpass():
+    return {"elements": [
+        node(1, "가역", 37.50, 127.00), node(2, "나", 37.50, 127.02), node(3, "다 (Da)", 37.50, 127.04),
+        node(4, "다", 37.50, 127.04), node(5, "라역", 37.46, 127.04),
+        node(6, "모르는역", 37.40, 127.00),
+        rel(10, "수도권 전철 2호선", [1, 2, 3]),
+        rel(11, "수도권 전철 2호선 (반대)", [3, 2, 1]),
+        rel(12, "신분당선", [4, 5]),
+        rel(13, "KTX 경부선", [1, 5]),
+        rel(14, "외딴선", [6, 1]),  # 아는 역이 하나뿐이라 빠진다
+    ]}
+
+
+class NormalizeTests(TestCase):
+    def test_strips_suffix_brackets_and_spaces(self):
+        self.assertEqual(transit.normalize_station_name("강남역"), "강남")
+        self.assertEqual(transit.normalize_station_name("서울역(1호선)"), "서울")
+        self.assertEqual(transit.normalize_station_name("디지털 미디어시티 (DMC)"), "디지털미디어시티")
+        self.assertEqual(transit.normalize_station_name("역"), "역")
+        self.assertEqual(transit.normalize_station_name(None), "")
+
+
+class SpeedTests(TestCase):
+    def test_line_specific_speed(self):
+        self.assertEqual(transit.line_speed_kmh("신분당선"), 50.0)
+        self.assertEqual(transit.line_speed_kmh("수도권 전철 2호선"), transit.DEFAULT_SPEED_KMH)
+        self.assertEqual(transit.line_speed_kmh(None), transit.DEFAULT_SPEED_KMH)
+
+
+class ParseRoutesTests(TestCase):
+    def test_keeps_known_stations_and_drops_long_distance_trains(self):
+        routes = dict(transit.parse_routes(sample_overpass(), KNOWN))
+        self.assertNotIn("KTX 경부선", routes)
+        self.assertNotIn("외딴선", routes)
+        self.assertEqual([s for s, _, _ in routes["수도권 전철 2호선"]], ["가", "나", "다"])
+        self.assertEqual([s for s, _, _ in routes["신분당선"]], ["다", "라"])
+
+    def test_platform_roles_are_ignored(self):
+        data = {"elements": [node(1, "가", 37.5, 127.0), node(2, "나", 37.5, 127.02),
+                             rel(10, "선", [1, 2], role="platform")]}
+        self.assertEqual(transit.parse_routes(data, KNOWN), [])
+
+
+class GraphTests(TestCase):
+    def setUp(self):
+        self.adj, self.by_station = transit.build_graph(transit.parse_routes(sample_overpass(), KNOWN))
+
+    def test_same_station_has_one_node_per_line(self):
+        self.assertEqual(self.by_station["다"], {("다", "수도권 전철 2호선"), ("다", "수도권 전철 2호선 (반대)"), ("다", "신분당선")})
+
+    def test_times_include_board_wait_and_transfer(self):
+        times = transit.times_from(self.adj, self.by_station, "가")
+        self.assertEqual(times["가"], (0.0, 0))
+        ride = transit.segment_minutes(37.50, 127.00, 37.50, 127.02, transit.DEFAULT_SPEED_KMH)
+        self.assertAlmostEqual(times["나"][0], transit.BOARD_WAIT_MIN + ride, places=3)
+        minutes, transfers = times["라"]
+        self.assertEqual(transfers, 1)
+        self.assertGreater(minutes, times["다"][0] + transit.TRANSFER_MIN)
+
+    def test_unreachable_station_is_absent(self):
+        self.assertNotIn("모르는", transit.times_from(self.adj, self.by_station, "가"))
+
+
+class ScriptTests(TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.conn = sqlite3.connect(str(Path(self._tmp.name) / "pre.db"))
+        btt.ensure_schema(self.conn)
+        self.now = datetime(2026, 12, 8, 1, 0)
+
+    def _build(self):
+        adj, by_station = transit.build_graph(transit.parse_routes(sample_overpass(), KNOWN))
+        return btt.write_station_times(self.conn, adj, by_station, self.now)
+
+    def test_write_station_times_replaces_all_rows(self):
+        first = self._build()
+        second = self._build()
+        self.assertEqual(first, second)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM station_times").fetchone()[0], 16)
+
+    def test_freshness_window(self):
+        self.assertFalse(btt.is_fresh(self.conn, self.now))
+        self._build()
+        self.assertTrue(btt.is_fresh(self.conn, self.now))
+        self.assertFalse(btt.is_fresh(self.conn, datetime(2027, 1, 20)))
+
+    def test_summarize(self):
+        count, within, mean_err = btt.summarize([(30, 32), (40, 50), (20, 20)])
+        self.assertEqual(count, 3)
+        self.assertAlmostEqual(within, 2 / 3)
+        self.assertAlmostEqual(mean_err, 4.0)
+        self.assertEqual(btt.summarize([]), (0, 0.0, 0.0))
+
+    def test_kakao_response_parsing(self):
+        session = mock.Mock()
+        session.get.return_value = mock.Mock(status_code=200, json=lambda: {"routes": [{"properties": {"totalTime": 1800}}]})
+        st = {"lat": 37.5, "lng": 127.0}
+        self.assertEqual(btt.kakao_transit_minutes(session, "k", st, st), 30)
+        params = session.get.call_args.kwargs["params"]
+        self.assertEqual((params["start_x"], params["start_y"]), (127.0, 37.5))
+        session.get.return_value = mock.Mock(status_code=500)
+        self.assertIsNone(btt.kakao_transit_minutes(session, "k", st, st))
+
+    def test_validate_records_pairs_and_skips_without_key(self):
+        self.assertIsNone(btt.validate(self.conn, {}, None, self.now))
+        self.conn.executemany("INSERT INTO station_times VALUES (?,?,?,?,?)", [
+            ("가", "라", 30.0, 1, "t"), ("나", "라", 20.0, 1, "t"), ("가", "나", 5.0, 0, "t"),
+        ])
+        stations = {n: {"lat": 37.5, "lng": 127.0} for n in KNOWN}
+        with mock.patch.object(btt, "kakao_transit_minutes", side_effect=[32.0, 40.0]):
+            count, within, _ = btt.validate(self.conn, stations, "k", self.now, session=mock.Mock(), seed=1, pause=0)
+        self.assertEqual(count, 2)  # 5분 구간은 표본에서 빠진다
+        self.assertEqual(within, 0.5)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM transit_validation").fetchone()[0], 2)
