@@ -1,0 +1,65 @@
+name: SearchHouse-Walk-Time-Precompute
+
+# 단지 좌표와 단지→가까운 역 도보 시간을 미리 계산해 server/data/precomputed.db 에 쌓는다.
+# 공용 Overpass(OpenStreetMap) 다운로드 한도 때문에 매일 밤 최대 250역씩 나눠 받고,
+# 한 역은 30일마다 다시 계산한다. 실거래 수집(KST 06:00)과 겹치지 않게 KST 01:00 에 돈다.
+on:
+  schedule:
+    - cron: '0 16 * * *' # 매일 UTC 16:00 (한국 시간 01:00)
+  workflow_dispatch:
+
+concurrency:
+  group: walk-time-precompute
+  cancel-in-progress: false
+
+jobs:
+  precompute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install requests python-dotenv
+
+      # KAKAO_REST_API_KEY 가 없으면 좌표 단계는 건너뛰고, 이미 있는 좌표로만 도보 시간을 계산한다.
+      - name: Geocode complexes and compute walk times
+        env:
+          KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+        run: python server/build_walk_times.py
+
+      - name: Commit and push precomputed data
+        if: ${{ !cancelled() }}
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          git config --global user.name "SearchHouse-Bot"
+          git config --global user.email "bot@searchhouse.com"
+          git add server/data/precomputed.db
+          if git diff --staged --quiet; then
+            echo "No precomputed changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: [자동] 단지 좌표·도보 시간 갱신 [skip ci]"
+          for attempt in 1 2 3 4 5; do
+            if git pull --rebase --autostash origin "$TARGET_BRANCH" \
+                && git push origin "HEAD:$TARGET_BRANCH"; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "Push attempt $attempt failed."
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::Failed to push precomputed data after 5 attempts."
+          exit 1
