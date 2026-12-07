@@ -9,6 +9,7 @@ from urllib3.util.retry import Retry
 from datetime import datetime
 from dotenv import load_dotenv
 
+from lib import deal_store
 from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
 
 load_dotenv()
@@ -59,7 +60,7 @@ def _has_column(cursor, table, column):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = deal_store.connect(DB_PATH)
     cursor = conn.cursor()
 
     cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='transactions'")
@@ -207,7 +208,7 @@ def fetch_and_save(city_code, deal_ymd):
         if not item_list:
             break
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = deal_store.connect(DB_PATH)
         cursor = conn.cursor()
 
         for item in item_list:
@@ -344,7 +345,7 @@ def run_collector(target_month=None, months=3):
 
         # 일부 지역이 실패했어도 받은 만큼은 커밋되므로 플래그는 항상 다시 맞춘다.
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = deal_store.connect(DB_PATH)
             changed = recompute_new_high_flags(conn)
             conn.commit()
             conn.close()
@@ -356,7 +357,7 @@ def run_collector(target_month=None, months=3):
         # WAL 모드에서는 변경분이 -wal 파일에 남을 수 있다.
         # CI가 커밋하는 것은 DB 본체뿐이므로 종료 전에 합쳐준다.
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = deal_store.connect(DB_PATH)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.close()
         except Exception as e:
