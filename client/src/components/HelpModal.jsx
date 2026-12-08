@@ -5,7 +5,7 @@ function HelpModal({ isOpen, onClose }) {
   return (
     <div className="fixed inset-0 z-[9999] flex items-end md:items-center justify-center" onClick={onClose}>
       <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-md animate-in fade-in duration-300" />
-      <div className="relative bg-white w-full md:w-[520px] md:max-h-[88vh] max-h-[93vh] md:rounded-[2.5rem] rounded-t-[2.5rem] shadow-[0_30px_80px_rgba(0,0,0,0.35)] overflow-hidden flex flex-col animate-in slide-in-from-bottom-10 duration-500" onClick={e => e.stopPropagation()}>
+      <div className="relative bg-white w-full md:w-[520px] md:max-h-[88dvh] max-h-[93dvh] md:rounded-[2.5rem] rounded-t-[2.5rem] shadow-[0_30px_80px_rgba(0,0,0,0.35)] overflow-hidden flex flex-col animate-in slide-in-from-bottom-10 duration-500" onClick={e => e.stopPropagation()}>
 
         {/* 헤더 */}
         <div className="sticky top-0 bg-white/90 backdrop-blur-xl z-10 px-7 pt-6 pb-4 border-b border-gray-100 flex items-center justify-between">
@@ -21,7 +21,7 @@ function HelpModal({ isOpen, onClose }) {
           <button onClick={onClose} aria-label="사용 가이드 닫기" className="p-2 bg-gray-100 rounded-full hover:bg-gray-200 transition-all active:scale-90"><X size={18} className="text-gray-500" /></button>
         </div>
 
-        <div className="flex-1 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 overflow-y-auto overscroll-contain custom-scrollbar pb-[env(safe-area-inset-bottom)]">
 
           {/* 히어로 훅 */}
           <div className="bg-gray-900 px-7 py-8 text-white">

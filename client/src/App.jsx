@@ -351,7 +351,7 @@ function App() {
         md:inset-y-0 md:left-0 md:w-[420px] md:bg-white md:border-r md:border-gray-100 md:shadow-[10px_0_30px_rgba(0,0,0,0.02)]
         ${isMobile
           ? `inset-x-0 bottom-0 bg-white rounded-t-[2.5rem] shadow-[0_-20px_60px_rgba(0,0,0,0.12)] overflow-hidden 
-             ${mobileSheetState === 'hidden' ? 'translate-y-full' : (mobileSheetState === 'peek' ? 'translate-y-[calc(100%-80px)]' : 'translate-y-0 h-[85vh]')}`
+             ${mobileSheetState === 'hidden' ? 'translate-y-full pointer-events-none' : (mobileSheetState === 'peek' ? 'translate-y-[calc(100%-96px)]' : 'translate-y-0 h-[90dvh]')}`
           : (isSidebarOpen ? 'translate-x-0' : '-translate-x-full')
         }
       `}>
@@ -359,20 +359,21 @@ function App() {
           {isSidebarOpen ? <ChevronLeft size={20} strokeWidth={3} /> : <ChevronRight size={20} strokeWidth={3} className="ml-4" />}
         </button>
 
-        <div className="md:hidden w-full h-8 flex items-center justify-center cursor-pointer shrink-0 border-b border-gray-50" onClick={() => setMobileSheetState(prev => prev === 'full' ? 'peek' : 'full')}>
+        <div role="button" aria-label={mobileSheetState === 'full' ? '검색 패널 접기' : '검색 패널 펼치기'} className="md:hidden w-full h-7 flex items-center justify-center cursor-pointer shrink-0" onClick={() => setMobileSheetState(prev => prev === 'full' ? 'peek' : 'full')}>
           <div className="w-12 h-1.5 bg-gray-200 rounded-full" />
         </div>
 
-        <div className="flex flex-col h-full overflow-hidden relative">
-          <div className="p-6 md:p-8 shrink-0 relative bg-white z-[100] border-b border-gray-50">
-            <div className="flex items-center justify-between mb-4 md:mb-6">
-              <div className="flex items-center space-x-3 cursor-pointer" onClick={() => window.location.reload()}>
+        {/* 모바일은 조건 입력과 결과 목록을 한 번에 스크롤한다. 입력부를 고정하면 작은 화면에서 탐색 버튼이 잘려 닿지 않는다 */}
+        <div className="flex flex-col h-full relative overflow-y-auto overscroll-contain md:overflow-hidden">
+          <div className="px-5 pb-5 pt-1 md:p-8 shrink-0 relative bg-white z-[100] border-b border-gray-50" onClick={() => { if (isMobile && mobileSheetState === 'peek') setMobileSheetState('full'); }}>
+            <div className="flex items-center justify-between mb-4 md:mb-6 h-12">
+              <div className="flex items-center space-x-3 cursor-pointer" onClick={() => { if (!isMobile) window.location.reload(); }}>
                 <img src="logo.svg" alt="Logo" className="w-10 h-10 md:w-12 md:h-12" />
                 <span className="text-lg md:text-2xl font-black uppercase tracking-tight text-slate-900">Search House</span>
               </div>
               <div className="flex items-center gap-2">
-                <button onClick={() => setShowHelp(true)} aria-label="사용 가이드 열기" className="p-2 bg-gray-100 rounded-full transition-colors hover:bg-blue-50 active:bg-blue-100" title="사용 가이드"><HelpCircle size={16} className="text-gray-400 hover:text-blue-500" /></button>
-                <button onClick={() => { if(isMobile) setMobileSheetState('hidden'); else setIsSidebarOpen(false); }} aria-label="검색 패널 닫기" className="p-2 bg-gray-100 rounded-full md:hidden transition-colors active:bg-gray-200"><X size={20} /></button>
+                <button onClick={() => setShowHelp(true)} aria-label="사용 가이드 열기" className="w-10 h-10 flex items-center justify-center bg-gray-100 rounded-full transition-colors hover:bg-blue-50 active:bg-blue-100" title="사용 가이드"><HelpCircle size={16} className="text-gray-400 hover:text-blue-500" /></button>
+                <button onClick={(e) => { e.stopPropagation(); if(isMobile) setMobileSheetState(results && results.length > 0 ? 'hidden' : 'peek'); else setIsSidebarOpen(false); }} aria-label="검색 패널 닫기" className={`w-10 h-10 bg-gray-100 rounded-full md:hidden flex items-center justify-center transition-colors active:bg-gray-200 ${mobileSheetState === 'full' ? '' : 'invisible'}`}><ChevronDown size={20} /></button>
               </div>
             </div>
 
@@ -383,7 +384,8 @@ function App() {
                   <span className="text-[10px] font-black bg-gray-100 text-gray-500 px-2 py-1 rounded-full">{inputs.user1.salary}만</span>
                   <span className="text-[10px] font-black bg-gray-100 text-gray-500 px-2 py-1 rounded-full">주거비 {Math.round(housingRatio * 100)}%</span>
                 </div>
-                <button onClick={() => { setInputsCollapsed(false); if(isMobile) setMobileSheetState('full'); }} className="w-full py-2 bg-gray-100 hover:bg-gray-200 rounded-xl text-[11px] font-black text-gray-500 flex items-center justify-center gap-1.5 transition-colors"><Settings2 size={13} /> 조건 수정</button>
+                <button onClick={() => { setInputsCollapsed(false); if(isMobile) setMobileSheetState('full'); }} className="w-full py-2.5 md:py-2 bg-gray-100 hover:bg-gray-200 rounded-xl text-[12px] md:text-[11px] font-black text-gray-500 flex items-center justify-center gap-1.5 transition-colors"><Settings2 size={13} /> 조건 수정</button>
+                <button onClick={(e) => { e.stopPropagation(); setShowCompare(true); }} className="w-full py-2.5 md:py-2 bg-white border border-gray-200 hover:border-blue-300 rounded-xl text-[12px] md:text-[11px] font-black text-gray-700 flex items-center justify-center gap-1.5 transition-colors"><Scale size={13} /> 후보 단지 비교{compareCandidates.length > 0 ? ` (${compareCandidates.length})` : ''}</button>
               </div>
             ) : (
             <div className="space-y-3 md:space-y-4">
@@ -394,8 +396,8 @@ function App() {
                 <p className="text-[11px] font-bold text-gray-600 leading-tight">인생 시급과 워라밸 가치를 반영한 최적의 입지 분석</p>
               </div>
               <div className="flex p-1 bg-gray-100 rounded-xl">
-                <button onClick={() => setMode('single')} className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${mode === 'single' ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>1인 가구</button>
-                <button onClick={() => setMode('couple')} className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${mode === 'couple' ? 'bg-white shadow-sm text-pink-500' : 'text-gray-400'}`}>부부/커플</button>
+                <button onClick={() => setMode('single')} className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all ${mode === 'single' ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>1인 가구</button>
+                <button onClick={() => setMode('couple')} className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all ${mode === 'couple' ? 'bg-white shadow-sm text-pink-500' : 'text-gray-400'}`}>부부/커플</button>
               </div>
               <div className="space-y-3">
                 <div className="space-y-1">
@@ -405,7 +407,7 @@ function App() {
                 <div className="flex gap-2">
                   <div className="flex-1 space-y-1">
                     <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">연봉 (만원)</div>
-                    <div className="relative group"><Coins className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-300" /><input type="number" value={inputs.user1.salary} onChange={(e) => setInputs({...inputs, user1: {...inputs.user1, salary: parseInt(e.target.value)||0}})} className="w-full pl-10 pr-4 py-2.5 bg-gray-50 border-none rounded-xl text-[13px] font-black outline-none focus:ring-2 focus:ring-blue-500/20" /></div>
+                    <div className="relative group"><Coins className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-300" /><input type="number" inputMode="numeric" value={inputs.user1.salary} onChange={(e) => setInputs({...inputs, user1: {...inputs.user1, salary: parseInt(e.target.value)||0}})} className="w-full pl-10 pr-4 py-2.5 bg-gray-50 border-none rounded-xl text-[13px] font-black outline-none focus:ring-2 focus:ring-blue-500/20" /></div>
                   </div>
                   <div className="shrink-0 space-y-1">
                     <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">이동 수단</div>
@@ -426,7 +428,7 @@ function App() {
                   <div className="flex gap-2">
                     <div className="flex-1 space-y-1">
                       <div className="text-[10px] font-black text-pink-400 uppercase tracking-widest pl-1">연봉 (만원)</div>
-                      <div className="relative group"><Coins className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-300" /><input type="number" value={inputs.user2.salary} onChange={(e) => setInputs({...inputs, user2: {...inputs.user2, salary: parseInt(e.target.value)||0}})} className="w-full pl-10 pr-4 py-2.5 bg-gray-50 border-none rounded-xl text-[13px] font-black outline-none focus:ring-2 focus:ring-pink-500/20" /></div>
+                      <div className="relative group"><Coins className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-300" /><input type="number" inputMode="numeric" value={inputs.user2.salary} onChange={(e) => setInputs({...inputs, user2: {...inputs.user2, salary: parseInt(e.target.value)||0}})} className="w-full pl-10 pr-4 py-2.5 bg-gray-50 border-none rounded-xl text-[13px] font-black outline-none focus:ring-2 focus:ring-pink-500/20" /></div>
                     </div>
                     <div className="shrink-0 space-y-1">
                       <div className="text-[10px] font-black text-pink-400 uppercase tracking-widest pl-1">이동 수단</div>
@@ -442,7 +444,7 @@ function App() {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between px-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest">소득 대비 주거비 한도</div><div className={`text-[11px] font-black ${getBudgetStatus(housingRatio).color}`}>{getBudgetStatus(housingRatio).icon} 월 {Math.round(((mode === 'couple' ? inputs.user1.salary + inputs.user2.salary : inputs.user1.salary) * housingRatio / 12))}만원 이내 ({getBudgetStatus(housingRatio).label})</div></div>
                 <div className="flex bg-gray-100 rounded-xl p-1 gap-0.5">
-                  {[0.1, 0.2, 0.25, 0.3, 0.4].map((ratio) => { const status = getBudgetStatus(ratio); return (<button key={ratio} onClick={() => setHousingRatio(ratio)} className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${housingRatio === ratio ? `bg-white shadow-sm ${status.color}` : 'text-gray-400 hover:text-gray-600'}`}>{Math.round(ratio * 100)}%</button>); })}
+                  {[0.1, 0.2, 0.25, 0.3, 0.4].map((ratio) => { const status = getBudgetStatus(ratio); return (<button key={ratio} onClick={() => setHousingRatio(ratio)} className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all ${housingRatio === ratio ? `bg-white shadow-sm ${status.color}` : 'text-gray-400 hover:text-gray-600'}`}>{Math.round(ratio * 100)}%</button>); })}
                 </div>
               </div>
 
@@ -453,7 +455,7 @@ function App() {
                     <button
                       key={option.id}
                       onClick={() => setResidentType(option.id)}
-                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${residentType === option.id ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400 hover:text-gray-600'}`}
+                      className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all ${residentType === option.id ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400 hover:text-gray-600'}`}
                     >
                       {option.label}
                     </button>
@@ -469,7 +471,7 @@ function App() {
                 <div className="relative group">
                   <Home className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-300" />
                   <input
-                    type="number"
+                    type="number" inputMode="numeric"
                     value={availableCash || ''}
                     onChange={(e) => setAvailableCash(parseInt(e.target.value) || 0)}
                     placeholder="예: 5000  (미입력 시 기회비용 모델)"
@@ -496,7 +498,7 @@ function App() {
                     <button 
                       key={p.id} 
                       onClick={() => setPreference(p.id)} 
-                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all flex items-center justify-center gap-1.5 
+                      className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all flex items-center justify-center gap-1.5 
                         ${preference === p.id ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400 hover:text-gray-600'}`}
                     >
                       {p.icon} {p.label}
@@ -505,9 +507,9 @@ function App() {
                 </div>
               </div>
 
-              <div className="flex gap-2">
-                <div className="flex-1 space-y-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">집 크기</div><div className="flex bg-gray-100 rounded-xl p-0.5 gap-0.5">{[['all', '전체'], ['10', '10평대'], ['20', '20평대'], ['30', '30평대'], ['40', '40평+']].map(([val, label]) => (<button key={val} onClick={() => setRoomType(val)} className={`flex-1 py-1.5 rounded-lg text-[10px] font-black transition-all ${roomType === val ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>{label}</button>))}</div></div>
-                <div className="flex-1 space-y-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">준공</div><div className="flex bg-gray-100 rounded-xl p-0.5 gap-0.5">{[[0, '전체'], [5, '5년'], [10, '10년'], [20, '20년']].map(([val, label]) => (<button key={val} onClick={() => setBuildingAge(val)} className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition-all ${buildingAge === val ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>{label}</button>))}</div></div>
+              <div className="flex flex-col gap-3 sm:flex-row sm:gap-2">
+                <div className="flex-1 space-y-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">집 크기</div><div className="flex bg-gray-100 rounded-xl p-0.5 gap-0.5">{[['all', '전체'], ['10', '10평대'], ['20', '20평대'], ['30', '30평대'], ['40', '40평+']].map(([val, label]) => (<button key={val} onClick={() => setRoomType(val)} className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[10px] font-black whitespace-nowrap transition-all ${roomType === val ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>{label}</button>))}</div></div>
+                <div className="flex-1 space-y-1"><div className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">준공</div><div className="flex bg-gray-100 rounded-xl p-0.5 gap-0.5">{[[0, '전체'], [5, '5년'], [10, '10년'], [20, '20년']].map(([val, label]) => (<button key={val} onClick={() => setBuildingAge(val)} className={`flex-1 py-2.5 md:py-1.5 rounded-lg text-[12px] md:text-[11px] font-black transition-all ${buildingAge === val ? 'bg-white shadow-sm text-blue-600' : 'text-gray-400'}`}>{label}</button>))}</div></div>
               </div>
               <div className="pt-1 px-1"><p className="text-[9px] font-black text-gray-300">{usesCarRouting && realtimeRouting !== false
                   ? '※ 카카오 길찾기 API로 고른 출발 시각(다음 주 월요일)의 교통 예측 반영'
@@ -522,16 +524,16 @@ function App() {
               {searchError && (
                 <div className="rounded-xl border border-red-100 bg-red-50 p-3" role="alert" aria-live="assertive">
                   <p className="text-[11px] font-bold text-red-700">{searchError}</p>
-                  <button onClick={handleSearch} disabled={loading || !isReady} className="mt-2 text-[11px] font-black text-red-700 underline disabled:opacity-50">다시 시도</button>
+                  <button onClick={handleSearch} disabled={loading || (!isReady && !mapError)} className="mt-2 text-[11px] font-black text-red-700 underline disabled:opacity-50">다시 시도</button>
                 </div>
               )}
-              <button onClick={handleSearch} disabled={loading || !isReady} className="w-full bg-gray-900 hover:bg-black text-white font-black py-4 rounded-xl shadow-xl active:scale-[0.98] flex items-center justify-center space-x-2 transition-all">{loading ? <Loader2 className="animate-spin" size={20} /> : <Search size={20} strokeWidth={3} />}<span>스마트 주거 탐색 시작</span></button>
+              <button onClick={handleSearch} disabled={loading || (!isReady && !mapError)} className="w-full bg-gray-900 hover:bg-black text-white font-black py-4 rounded-xl shadow-xl active:scale-[0.98] flex items-center justify-center space-x-2 transition-all">{loading ? <Loader2 className="animate-spin" size={20} /> : <Search size={20} strokeWidth={3} />}<span>스마트 주거 탐색 시작</span></button>
               <button onClick={() => setShowCompare(true)} className="w-full bg-white border border-gray-200 hover:border-blue-300 text-gray-800 font-black py-3 rounded-xl flex items-center justify-center space-x-2 transition-all"><Scale size={18} /><span>후보 단지 비교{compareCandidates.length > 0 ? ` (${compareCandidates.length})` : ''}</span></button>
             </div>
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto px-6 py-4 custom-scrollbar space-y-3 border-t border-gray-50 bg-gray-50/30 pb-32">
+          <div className="md:flex-1 md:overflow-y-auto px-5 md:px-6 py-4 custom-scrollbar space-y-3 border-t border-gray-50 bg-gray-50/30 pb-[calc(2rem+env(safe-area-inset-bottom))] md:pb-32">
             {results && results.length > 0 ? (
               <>
                 <div className="flex items-center justify-between px-1 mb-1">
@@ -565,7 +567,8 @@ function App() {
                         <div className="flex-1 bg-orange-50 rounded-xl p-2.5 text-center border border-orange-100"><div className="text-[8px] font-black text-orange-500 uppercase mb-1">보이지 않는 비용</div><div className="text-[18px] font-black text-orange-600 tracking-tighter leading-none">{topApt?.hidden_life_cost}<span className="text-[11px] text-orange-400 ml-0.5">만</span></div><div className="text-[8px] font-bold text-orange-300 mt-0.5">당신의 시간 가치</div></div>
                       </div>
                       <div className="flex flex-col gap-1.5 mt-2.5">
-                        <div className="flex items-center gap-2">
+                        {/* 좁은 화면·커플 모드에서 배지가 세로로 찌그러지지 않게 줄바꿈하고 배지 안 글자는 한 줄로 둔다 */}
+                        <div className="flex flex-wrap items-center gap-2 whitespace-nowrap">
                           <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all ${getTimeStatus(spot.commute_time_1).bg} ${getTimeStatus(spot.commute_time_1).border}`}>
                             {inputs.user1.transport === 'car' ? <Car size={10} className={getTimeStatus(spot.commute_time_1).color} /> : <Bus size={10} className={getTimeStatus(spot.commute_time_1).color} />}
                             <span className={`text-[11px] font-black ${getTimeStatus(spot.commute_time_1).color}`}>나: {spot.commute_time_1}분</span>
@@ -597,7 +600,7 @@ function App() {
                             </div>
                           )}
                           <div className="ml-auto flex items-center gap-1">
-                            <div className="text-[10px] font-black text-gray-400 mr-1">총 {spot.total_cost}만/월</div>
+                            <div className="text-[10px] font-black text-gray-400 mr-1 whitespace-nowrap">총 {spot.total_cost}만/월</div>
                             <ChevronDown size={14} className={`text-gray-300 transition-transform ${expandedSpotIndex === i ? 'rotate-180' : ''}`} />
                           </div>
                         </div>
@@ -614,7 +617,7 @@ function App() {
                           const full = !added && compareCandidates.length >= MAX_COMPARE;
                           return (
                             <button onClick={() => setCompareCandidates((list) => addCandidate(list, candidate))} disabled={added || full}
-                              className="mb-3 inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1 text-[11px] font-black text-gray-600 hover:border-blue-300 disabled:opacity-50">
+                              className="mb-3 inline-flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-2 md:px-2.5 md:py-1 text-[12px] md:text-[11px] font-black text-gray-600 hover:border-blue-300 disabled:opacity-50">
                               <Scale size={12} />{added ? '비교에 담김' : full ? `비교는 ${MAX_COMPARE}곳까지` : '비교 담기'}
                             </button>
                           );
@@ -685,7 +688,7 @@ function App() {
       </div>
 
       {results && results.length > 0 && mobileSheetState === 'hidden' && (
-        <div className="md:hidden absolute bottom-6 inset-x-0 z-[1100] flex overflow-x-auto no-scrollbar gap-4 px-4 snap-x pb-4">
+        <div className="md:hidden absolute bottom-[max(1rem,env(safe-area-inset-bottom))] inset-x-0 z-[1100] flex overflow-x-auto no-scrollbar gap-3 px-4 snap-x snap-mandatory pb-2">
           {results.map((spot, i) => {
             const topApt = spot.complexes[0];
             const isSelected = expandedSpotIndex === i;
@@ -703,12 +706,12 @@ function App() {
                     <div><div className="text-[10px] font-black text-blue-500 uppercase">{spot.nearest_stations?.length > 0 ? spot.nearest_stations.join(' / ') + ' 인근' : (spot.dong || spot.name) + ' 인근'}</div><h6 className="text-[16px] font-black tracking-tighter truncate w-[40vw]">{topApt?.name}</h6></div>
                   </div>
                   <div className="text-right">
-                    <div className="text-[18px] font-black text-gray-900 leading-none">월 {spot.total_cost}만</div>
+                    <div className="text-[18px] font-black text-gray-900 leading-none whitespace-nowrap">월 {spot.total_cost}만</div>
                     <div className="text-[9px] font-black text-gray-300 uppercase mt-1">총 기회비용</div>
                   </div>
                 </div>
                 {/* 커플 모드는 배지가 하나 늘어 한 줄에 다 들어가지 않으므로 그때만 줄바꿈을 허용한다 */}
-                <div className={`flex items-center gap-2 ${mode === 'couple' ? 'flex-wrap' : ''}`}>
+                <div className={`flex items-center gap-2 whitespace-nowrap ${mode === 'couple' ? 'flex-wrap' : ''}`}>
                   <div className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] font-black ${getTimeStatus(spot.commute_time_1).bg} ${getTimeStatus(spot.commute_time_1).color} border ${getTimeStatus(spot.commute_time_1).border}`}>
                     {inputs.user1.transport === 'car' ? <Car size={12} /> : <Bus size={12} />} {mode === 'couple' ? '나: ' : ''}{spot.commute_time_1}분
                     <span className="opacity-60 ml-1.5 pl-1.5 border-l border-gray-200 flex gap-1">
@@ -736,9 +739,12 @@ function App() {
         </div>
       )}
 
-      <button onClick={() => setMobileSheetState(prev => prev === 'hidden' ? 'peek' : 'full')} aria-label={mobileSheetState === 'full' ? '검색 패널 접기' : '검색 패널 열기'} className="md:hidden absolute bottom-8 right-6 z-[1100] w-14 h-14 bg-gray-900 text-white rounded-2xl shadow-2xl flex items-center justify-center active:scale-90 transition-all border-2 border-white/20">
-        {mobileSheetState === 'full' ? <ChevronDown size={24} /> : (results ? <Settings2 size={24} /> : <Search size={24} />)}
-      </button>
+      {/* 시트를 내렸을 때만 다시 여는 버튼을 둔다. 아래쪽에는 결과 카드가 있어 겹치지 않게 위에 둔다 */}
+      {isMobile && mobileSheetState === 'hidden' && (
+        <button onClick={() => setMobileSheetState('full')} aria-label="검색 패널 열기" className="absolute top-[max(1rem,env(safe-area-inset-top))] right-4 z-[1100] h-12 px-4 bg-gray-900 text-white rounded-2xl shadow-2xl flex items-center justify-center gap-2 active:scale-95 transition-all text-[13px] font-black">
+          {results ? <><Settings2 size={18} /><span>조건·목록</span></> : <><Search size={18} /><span>검색</span></>}
+        </button>
+      )}
 
       <HelpModal isOpen={showHelp} onClose={() => setShowHelp(false)} />
       <ComparePanel isOpen={showCompare} onClose={() => setShowCompare(false)} apiBaseUrl={API_BASE_URL} fetchWithTimeout={fetchWithTimeout}

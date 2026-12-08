@@ -80,23 +80,23 @@ export default function ComparePanel({ isOpen, onClose, apiBaseUrl, fetchWithTim
   return (
     <div className="fixed inset-0 z-[9999] flex items-end md:items-center justify-center" onClick={onClose}>
       <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-md" />
-      <div className="relative bg-white w-full md:w-[760px] md:max-h-[88vh] max-h-[93vh] md:rounded-[2rem] rounded-t-[2rem] shadow-2xl overflow-hidden flex flex-col" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="후보 단지 비교">
+      <div className="relative bg-white w-full md:w-[760px] md:max-h-[88dvh] max-h-[93dvh] md:rounded-[2rem] rounded-t-[2rem] shadow-2xl overflow-hidden flex flex-col" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="후보 단지 비교">
         <div className="px-6 pt-5 pb-4 border-b border-gray-100 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Scale size={18} className="text-blue-600" />
             <span className="text-[16px] font-black tracking-tight">후보 단지 비교</span>
-            <span className="text-[10px] font-bold text-gray-400">최대 {MAX_COMPARE}곳 · 메인 화면 조건 그대로</span>
+            <span className="hidden sm:inline text-[10px] font-bold text-gray-400">최대 {MAX_COMPARE}곳 · 메인 화면 조건 그대로</span>
           </div>
-          <button onClick={onClose} aria-label="비교 닫기" className="p-2 bg-gray-100 rounded-full hover:bg-gray-200"><X size={18} className="text-gray-500" /></button>
+          <button onClick={onClose} aria-label="비교 닫기" className="w-10 h-10 shrink-0 flex items-center justify-center bg-gray-100 rounded-full hover:bg-gray-200"><X size={18} className="text-gray-500" /></button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+        <div className="flex-1 overflow-y-auto overscroll-contain px-5 md:px-6 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] space-y-4">
           <div className="relative">
             <div className="flex items-center gap-2 rounded-xl border border-gray-200 px-3 py-2.5 focus-within:border-blue-400">
               <Search size={16} className="text-gray-400" />
               <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="단지 이름으로 찾기 (예: 래미안)" aria-label="단지 이름 검색"
                 disabled={candidates.length >= MAX_COMPARE}
-                className="flex-1 text-[13px] font-bold outline-none bg-transparent disabled:cursor-not-allowed" />
+                className="flex-1 min-w-0 py-1 text-[13px] font-bold outline-none bg-transparent disabled:cursor-not-allowed" />
               {searching && <Loader2 size={14} className="animate-spin text-gray-400" />}
             </div>
             {suggestions.length > 0 && (
@@ -116,9 +116,9 @@ export default function ComparePanel({ isOpen, onClose, apiBaseUrl, fetchWithTim
           <div className="flex flex-wrap gap-2">
             {candidates.length === 0 && <p className="text-[12px] font-bold text-gray-400">비교할 단지를 검색해 담거나, 추천 결과에서 "비교 담기"를 눌러 주세요.</p>}
             {candidates.map((c) => (
-              <span key={complexId(c)} className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1.5 text-[12px] font-black">
+              <span key={complexId(c)} className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 pl-3 pr-1 py-0.5 text-[12px] font-black">
                 {c.name}<span className="font-bold text-gray-400">{c.dong}</span>
-                <button onClick={() => setCandidates((list) => removeCandidate(list, complexId(c)))} aria-label={`${c.name} 빼기`}><Trash2 size={12} className="text-gray-400 hover:text-red-500" /></button>
+                <button onClick={() => setCandidates((list) => removeCandidate(list, complexId(c)))} aria-label={`${c.name} 빼기`} className="w-9 h-9 flex items-center justify-center rounded-full active:bg-gray-200"><Trash2 size={14} className="text-gray-400 hover:text-red-500" /></button>
               </span>
             ))}
           </div>

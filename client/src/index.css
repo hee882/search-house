@@ -40,3 +40,11 @@
     animation: loading-bar 5s ease-out forwards;
   }
 }
+
+/* iOS Safari 는 16px 보다 작은 입력칸에 초점이 가면 화면을 확대해 레이아웃이 밀린다 */
+@media (max-width: 767px) {
+  input, select, textarea { font-size: 16px !important; }
+}
+
+/* 모바일에서 버튼을 두 번 눌렀을 때 확대·지연이 생기지 않게 한다 */
+button, [role="button"], a, select { touch-action: manipulation; }
