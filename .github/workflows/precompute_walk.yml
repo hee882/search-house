@@ -5,7 +5,7 @@ name: SearchHouse-Walk-Time-Precompute
 # 한 역은 30일마다 다시 계산한다. 실거래 수집(KST 06:00)과 겹치지 않게 KST 01:00 에 돈다.
 on:
   schedule:
-    - cron: '0 16 * * *' # 매일 UTC 16:00 (한국 시간 01:00)
+    - cron: '17 16 * * *' # 매일 UTC 16:17 (한국 시간 01:17). 정각은 GitHub 예약 실행이 몰려 빠지기 쉽다
   workflow_dispatch:
 
 concurrency:

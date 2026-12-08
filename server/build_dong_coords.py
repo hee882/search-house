@@ -12,6 +12,9 @@
 """
 
 import argparse
+import sys as _sys
+_sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+from lib import deal_store  # noqa: E402  압축본(.gz)만 있어도 풀어서 연다
 import json
 import os
 import sqlite3
@@ -47,7 +50,7 @@ def collect_dong_pairs(since_year):
     if not os.path.exists(DB_PATH):
         raise SystemExit(f"DB를 찾을 수 없습니다: {DB_PATH}")
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = deal_store.connect(DB_PATH)
     pairs = set()
     for table in ("rent_transactions", "transactions"):
         try:
