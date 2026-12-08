@@ -33,7 +33,7 @@ client/                     server/
 │   └── lib/map/            └── data/
 │       ├── index.js             ├── stations.json     ← 후보 역 목록
 │       ├── useMap.js            ├── region_codes.json  ← 지역코드
-│       └── providers/           └── search_house.db    ← SQLite DB
+│       └── providers/           └── search_house.db.gz ← SQLite DB (압축본만 git, 실행 시 자동으로 풂)
 │           ├── kakao.js
 │           └── naver.js
 ```

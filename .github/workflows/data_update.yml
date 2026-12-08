@@ -98,7 +98,9 @@ jobs:
         run: |
           git config --global user.name "SearchHouse-Bot"
           git config --global user.email "bot@searchhouse.com"
-          git add server/data/search_house.db
+          # 원본은 GitHub 파일 한도(100MB)를 넘어 푸시가 거절되므로 압축본만 커밋한다
+          python server/lib/deal_store.py compress server/data/search_house.db
+          git add server/data/search_house.db.gz
           if git diff --staged --quiet; then
             echo "No database changes to commit."
             exit 0

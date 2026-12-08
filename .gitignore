@@ -40,3 +40,8 @@ GEMINI.md
 .gemini/
 .bkit/
 rewrite_history.py
+
+# 실거래 DB 원본은 100MB 한도를 넘어 git 에는 압축본(search_house.db.gz)만 둔다
+server/data/search_house.db
+server/data/*.extracting
+server/data/*.gz.tmp

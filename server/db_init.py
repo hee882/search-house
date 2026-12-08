@@ -1,4 +1,7 @@
 import sqlite3
+import sys as _sys
+_sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+from lib import deal_store  # noqa: E402  압축본(.gz)만 있어도 풀어서 연다
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -7,7 +10,7 @@ DB_PATH = os.path.join(BASE_DIR, "data", "search_house.db")
 def init_db():
     """데이터베이스 및 테이블 초기화"""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = deal_store.connect(DB_PATH)
     cursor = conn.cursor()
     
     # 1. 아파트 매매 실거래가 테이블
