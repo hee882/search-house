@@ -13,6 +13,10 @@ on:
         description: 'How many recent months to re-collect when month is empty (default 3).'
         required: false
         default: '3'
+  # 이 파일을 고쳐 main 에 넣으면 한 번 바로 돈다 (수동 실행 버튼을 쓸 수 없을 때). 자동 커밋은 [skip ci] 라 다시 돌지 않는다
+  push:
+    branches: [main]
+    paths: ['.github/workflows/data_update.yml']
 
 # 두 실행이 같은 DB 파일을 각자 고쳐 커밋하면 바이너리라 병합할 수 없다.
 # 수집 도중에 끊으면 그날 수집분을 잃으므로 뒤 실행을 취소하지 않고 대기시킨다.
