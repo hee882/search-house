@@ -19,6 +19,7 @@ import requests
 from dotenv import load_dotenv
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib.walk import OVERPASS_URLS as WALK_OVERPASS_URLS, overpass_post  # noqa: E402
 from lib.transit import (normalize_station_name, overpass_routes_query, parse_routes,  # noqa: E402
                          build_graph, times_from)
 
@@ -28,6 +29,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 PRECOMPUTED_DB_PATH = os.getenv("PRECOMPUTED_DB_PATH") or os.path.join(BASE, "data", "precomputed.db")
 STATIONS_PATH = os.path.join(BASE, "data", "stations.json")
 OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# 주 서버가 바쁘면(429·504·시간 초과 안내) 다른 공개 서버로 다시 묻는다
+OVERPASS_URLS = (OVERPASS_URL,) + tuple(u for u in WALK_OVERPASS_URLS if u != OVERPASS_URL)
 KAKAO_TRANSIT_URL = "https://dapi.kakao.com/v2/routing/publictraffic"
 CAPITAL_BBOX = (36.9, 126.3, 38.2, 127.9)  # 남, 서, 북, 동
 REFRESH_DAYS = 30
@@ -73,11 +76,27 @@ def is_fresh(conn, now, refresh_days=REFRESH_DAYS):
     return bool(row and row[0] and row[0] >= (now - timedelta(days=refresh_days)).isoformat(timespec="seconds"))
 
 
-def fetch_routes(session=None):
-    session = session or requests.Session()
-    res = session.post(OVERPASS_URL, data={"data": overpass_routes_query(CAPITAL_BBOX)}, timeout=300)
-    res.raise_for_status()
-    return res.json()
+def fetch_routes(session=None, attempts=2, pause=30):
+    """수도권 전철 노선 relation 과 정차 node 를 받는다.
+
+    Overpass 는 시간 초과 때도 HTTP 200 에 빈 elements 와 remark 를 돌려준다. 그걸 성공으로 보면
+    역→역 표가 0건으로 저장되고 실행은 '성공'으로 끝난다(2026-12-10). 노선이 하나도 없으면 실패로 보고
+    서버를 바꿔 다시 묻고, 끝내 못 받으면 예외로 알린다.
+    """
+    query = overpass_routes_query(CAPITAL_BBOX)
+    errors = []
+    for attempt in range(attempts):
+        if attempt and pause:
+            time.sleep(pause)
+        try:
+            data = overpass_post(query, session=session, urls=OVERPASS_URLS, timeout=300, pause=pause)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+            continue
+        if any(el.get("type") == "relation" for el in data.get("elements", [])):
+            return data
+        errors.append("노선 relation 0개")
+    raise RuntimeError("Overpass 노선 조회 실패: " + " | ".join(errors))
 
 
 def write_station_times(conn, adj, by_station, now):
@@ -165,7 +184,13 @@ def main(argv=None):
             if is_fresh(conn, now) and not args.force:
                 print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
                 return 0
-            routes = parse_routes(fetch_routes(), set(stations_by_name))
+            data = fetch_routes()
+            routes = parse_routes(data, stations_by_name)
+            relations = sum(1 for el in data.get("elements", []) if el.get("type") == "relation")
+            print(f"Overpass 노선 relation {relations}개 → 쓸 수 있는 노선 {len(routes)}개")
+            if not routes:
+                print("::error::역→역 노선을 하나도 못 만들었습니다 (역 이름·정차 역할 확인 필요). 기존 표를 지우지 않습니다.")
+                return 1
             adj, by_station = build_graph(routes)
             rows = write_station_times(conn, adj, by_station, now)
             print(f"노선 {len(routes)}개, 역 {len(by_station)}곳, 역→역 {rows}건 저장")

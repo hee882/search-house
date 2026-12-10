@@ -64,11 +64,36 @@ def overpass_routes_query(bbox):
     )
 
 
-def parse_routes(overpass_json, known_names):
+UNNAMED_STOP_MATCH_M = 300  # 이름 없는 정차 위치를 가장 가까운 역으로 볼 최대 거리
+
+
+def _resolve_station(node, known):
+    """정차 node → 알려진 역 이름(정규화) 또는 None.
+
+    OSM 정차 위치(stop_position)는 이름이 없는 경우가 많다. known 이 {이름: {lat, lng}} 이면
+    300m 안의 가장 가까운 역으로 맞춘다.
+    """
+    station = normalize_station_name(node.get("tags", {}).get("name"))
+    if station in known:
+        return station
+    if not isinstance(known, dict):
+        return None
+    best, best_m = None, UNNAMED_STOP_MATCH_M
+    for name, info in known.items():
+        if not isinstance(info, dict) or info.get("lat") is None:
+            continue
+        meters = haversine_m(node["lat"], node["lon"], info["lat"], info["lng"])
+        if meters <= best_m:
+            best, best_m = name, meters
+    return best
+
+
+def parse_routes(overpass_json, known):
     """Overpass 응답 → [(노선 이름, [(역 이름, lat, lng), ...])].
 
-    stations.json 에 있는 역(known_names, 정규화 이름)만 남긴다. 장거리 열차와 역이 2개 미만인
-    노선은 뺀다. 같은 역이 연달아 나오면(상·하행 정차 위치) 하나로 합친다.
+    known 은 정규화한 역 이름 집합, 또는 {이름: {lat, lng}} (이름 없는 정차 위치를 좌표로 맞출 때).
+    아는 역만 남기고, 장거리 열차와 역이 2개 미만인 노선은 뺀다. 같은 역이 연달아 나오면 하나로 합친다.
+    정차 역할(stop*)이 있는 relation 은 그것만 쓰고, 없으면(예전 방식 relation) 모든 node 멤버를 쓴다.
     """
     nodes = {}
     relations = []
@@ -84,15 +109,15 @@ def parse_routes(overpass_json, known_names):
         name = tags.get("name") or tags.get("ref") or ""
         if EXCLUDED_ROUTE.search(name):
             continue
+        node_members = [m for m in rel.get("members", []) if m.get("type") == "node"]
+        stop_members = [m for m in node_members if m.get("role") in STOP_ROLES]
         stops = []
-        for member in rel.get("members", []):
-            if member.get("type") != "node" or member.get("role") not in STOP_ROLES:
-                continue
+        for member in stop_members or node_members:
             node = nodes.get(member.get("ref"))
             if not node:
                 continue
-            station = normalize_station_name(node.get("tags", {}).get("name"))
-            if station not in known_names:
+            station = _resolve_station(node, known)
+            if station is None:
                 continue
             if stops and stops[-1][0] == station:
                 continue

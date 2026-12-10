@@ -179,6 +179,36 @@ class BuildScriptTests(TestCase):
         due = bwt.stations_due(self.pre, ["최근역", "오래된역", "새역"], datetime(2026, 12, 8))
         self.assertEqual(due, ["새역", "오래된역"])
 
+    def test_estimate_only_stations_stay_due_until_road_data_arrives(self):
+        from datetime import datetime
+        self.pre.executemany("INSERT INTO walk_times VALUES (?,?,?,?,?,?,?)", [
+            ("a", "최근역", "1", 5, 400, "osm", "2026-12-01T00:00:00"),
+            ("a", "추정만역", "1", 5, 400, "estimate", "2026-12-07T00:00:00"),
+            ("a", "오래된역", "1", 5, 400, "osm", "2026-10-01T00:00:00"),
+        ])
+        due = bwt.stations_due(self.pre, ["최근역", "추정만역", "오래된역", "새역"], datetime(2026, 12, 8))
+        self.assertEqual(due, ["새역", "추정만역", "오래된역"])
+
+    def test_stops_calling_overpass_after_repeated_failures(self):
+        rows = []
+        stations = []
+        for i in range(8):
+            lat = 37.50 + i * 0.01
+            stations.append({"name": f"역{i}", "lat": lat, "lng": 127.0, "line": "1"})
+            rows.append((f"c{i}", "가", "동", "11680", lat + 0.001, 127.0, "k", "t"))
+        self.pre.executemany("INSERT INTO complex_coords VALUES (?,?,?,?,?,?,?,?)", rows)
+        calls = []
+
+        def fetch(station, radius_m):
+            calls.append(station["name"])
+            raise ConnectionError
+
+        bwt.compute_walk_times(self.pre, stations, fetch=fetch, pause=0)
+        self.assertEqual(len(calls), bwt.MAX_CONSECUTIVE_FETCH_FAILURES)
+        # 나머지 역도 추정치로는 채운다
+        filled = {r[0] for r in self.pre.execute("SELECT DISTINCT station_name FROM walk_times WHERE method='estimate'")}
+        self.assertEqual(filled, {s["name"] for s in stations})
+
     def test_download_radius_follows_farthest_assigned_complex(self):
         self.pre.execute("INSERT INTO complex_coords VALUES ('a1','가','동','11680',37.5018,127.0034,'k','t')")
         seen = []
@@ -190,3 +220,41 @@ class BuildScriptTests(TestCase):
         bwt.compute_walk_times(self.pre, [STATION], fetch=fetch, pause=0)
         straight = walk.haversine_m(STATION["lat"], STATION["lng"], 37.5018, 127.0034)
         self.assertAlmostEqual(seen[0], straight + bwt.ROUTE_MARGIN_M, delta=1)
+
+
+class OverpassPostTests(TestCase):
+    class Resp:
+        def __init__(self, payload, status=200):
+            self.payload, self.status_code = payload, status
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise ConnectionError(self.status_code)
+
+        def json(self):
+            return self.payload
+
+    def _session(self, responses, seen):
+        class Session:
+            def post(_self, url, data=None, timeout=None, headers=None):
+                seen.append((url, headers))
+                return responses.pop(0)
+        return Session()
+
+    def test_sends_user_agent_and_moves_to_next_server_on_timeout_remark(self):
+        seen = []
+        session = self._session([self.Resp({"elements": [], "remark": "runtime error: Query timed out"}),
+                                 self.Resp({"elements": [{"type": "node"}]})], seen)
+        data = walk.overpass_post("q", session=session, urls=["https://a", "https://b"], pause=0)
+        self.assertEqual(data, {"elements": [{"type": "node"}]})
+        self.assertEqual([u for u, _ in seen], ["https://a", "https://b"])
+        self.assertIn("SearchHouse", seen[0][1]["User-Agent"])
+
+    def test_empty_result_without_remark_is_valid(self):
+        session = self._session([self.Resp({"elements": []})], [])
+        self.assertEqual(walk.overpass_post("q", session=session, urls=["https://a"], pause=0), {"elements": []})
+
+    def test_raises_after_all_servers_fail(self):
+        session = self._session([self.Resp({}, 429), self.Resp({}, 504)], [])
+        with self.assertRaises(RuntimeError):
+            walk.overpass_post("q", session=session, urls=["https://a", "https://b"], pause=0)
