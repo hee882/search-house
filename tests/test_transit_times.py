@@ -64,10 +64,24 @@ class ParseRoutesTests(TestCase):
         self.assertEqual([s for s, _, _ in routes["수도권 전철 2호선"]], ["가", "나", "다"])
         self.assertEqual([s for s, _, _ in routes["신분당선"]], ["다", "라"])
 
-    def test_platform_roles_are_ignored(self):
+    def test_platform_roles_are_ignored_when_stops_exist(self):
+        data = {"elements": [node(1, "가", 37.5, 127.0), node(2, "나", 37.5, 127.02), node(3, "다", 37.5, 127.04),
+                             rel(10, "선", [1, 2])]}
+        data["elements"][-1]["members"].append({"type": "node", "ref": 3, "role": "platform"})
+        self.assertEqual([s for s, _, _ in transit.parse_routes(data, KNOWN)[0][1]], ["가", "나"])
+
+    def test_falls_back_to_other_node_roles_when_no_stop_roles(self):
+        # 예전 방식(PTv1) relation 은 역할이 비어 있거나 platform 뿐이다
         data = {"elements": [node(1, "가", 37.5, 127.0), node(2, "나", 37.5, 127.02),
-                             rel(10, "선", [1, 2], role="platform")]}
-        self.assertEqual(transit.parse_routes(data, KNOWN), [])
+                             rel(10, "선", [1, 2], role="")]}
+        self.assertEqual([s for s, _, _ in transit.parse_routes(data, KNOWN)[0][1]], ["가", "나"])
+
+    def test_unnamed_stop_matches_nearest_known_station(self):
+        known = {"가": {"lat": 37.5, "lng": 127.0}, "나": {"lat": 37.5, "lng": 127.02}}
+        unnamed = {"type": "node", "id": 2, "lat": 37.5005, "lon": 127.0201, "tags": {}}
+        far = {"type": "node", "id": 3, "lat": 37.6, "lon": 127.3, "tags": {}}
+        data = {"elements": [node(1, "가", 37.5, 127.0), unnamed, far, rel(10, "선", [1, 2, 3])]}
+        self.assertEqual([s for s, _, _ in transit.parse_routes(data, known)[0][1]], ["가", "나"])
 
 
 class GraphTests(TestCase):
@@ -142,3 +156,41 @@ class ScriptTests(TestCase):
         self.assertEqual(count, 2)  # 5분 구간은 표본에서 빠진다
         self.assertEqual(within, 0.5)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM transit_validation").fetchone()[0], 2)
+
+
+class FetchRoutesTests(TestCase):
+    class FakeResponse:
+        def __init__(self, payload, status=200):
+            self.payload, self.status_code = payload, status
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise btt.requests.HTTPError(str(self.status_code))
+
+        def json(self):
+            return self.payload
+
+    def _session(self, responses):
+        calls = []
+
+        class Session:
+            def post(_self, url, data=None, timeout=None, headers=None):
+                calls.append(url)
+                item = responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+        return Session(), calls
+
+    def test_retries_timeout_remark_on_next_endpoint(self):
+        ok = {"elements": [{"type": "relation", "id": 1}]}
+        session, calls = self._session([self.FakeResponse({"elements": [], "remark": "runtime error: Query timed out"}),
+                                        self.FakeResponse(ok)])
+        self.assertEqual(btt.fetch_routes(session, pause=0), ok)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0], calls[1])
+
+    def test_raises_when_every_attempt_fails(self):
+        session, _ = self._session([self.FakeResponse({}, 429)] * 6)
+        with self.assertRaises(RuntimeError):
+            btt.fetch_routes(session, pause=0)

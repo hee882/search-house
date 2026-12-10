@@ -5,6 +5,7 @@
 """
 import heapq
 import math
+import time
 
 WALK_METERS_PER_MIN = 75  # 시속 4.5km
 DETOUR_FACTOR = 1.3       # 도로망이 없을 때 직선거리 대비 실제 보행 거리 비율(추정)
@@ -35,6 +36,42 @@ def nearest_stations(lat, lng, stations, k=3, max_m=2000):
             seen[st["name"]] = (d, st)
     ranked = sorted(seen.values(), key=lambda item: item[0])
     return [(st, d) for d, st in ranked[:k]]
+
+
+OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+# 공용 Overpass 서버는 기본 python-requests 식별자를 막거나 낮은 순위로 둔다. 누가 묻는지 밝힌다.
+OVERPASS_HEADERS = {"User-Agent": "SearchHouse/1.0 (+https://github.com/hee882/search-house)"}
+
+
+def overpass_post(query, session=None, urls=OVERPASS_URLS, timeout=180, pause=5):
+    """Overpass 질의를 서버를 바꿔 가며 보낸다. 모두 실패하면 RuntimeError.
+
+    Overpass 는 시간 초과·과부하 때도 HTTP 200 에 빈 elements 와 remark 를 준다.
+    그건 실패로 보고 다음 서버로 넘긴다. remark 없는 빈 결과는 정말로 없는 것이라 그대로 돌려준다.
+    """
+    if session is None:
+        import requests
+        session = requests.Session()
+    errors = []
+    for i, url in enumerate(urls):
+        if i and pause:
+            time.sleep(pause)
+        try:
+            res = session.post(url, data={"data": query}, timeout=timeout, headers=OVERPASS_HEADERS)
+            res.raise_for_status()
+            data = res.json()
+        except Exception as exc:  # noqa: BLE001 - 서버마다 실패 모양이 달라 모두 다음 서버로 넘긴다
+            errors.append(f"{url}: {type(exc).__name__} {exc}")
+            continue
+        if not data.get("elements") and data.get("remark"):
+            errors.append(f"{url}: {data['remark']}")
+            continue
+        return data
+    raise RuntimeError("Overpass 실패: " + " | ".join(errors))
 
 
 def overpass_query(lat, lng, radius_m):

@@ -25,7 +25,7 @@ from dotenv import load_dotenv
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib import deal_store  # noqa: E402
 from lib.walk import (nearest_stations, overpass_query, build_graph, walk_from_station,  # noqa: E402
-                      haversine_m)
+                      haversine_m, overpass_post, OVERPASS_URLS)
 
 load_dotenv()
 
@@ -43,6 +43,8 @@ OVERPASS_PAUSE_SECONDS = 2  # 공용 Overpass 서버 이용 수칙(과도한 연
 # 공용 Overpass 는 하루 다운로드량에 한도가 있어 한 번에 다 받지 않는다.
 # 매일 밤 최대 MAX_STATIONS_PER_RUN 역씩, REFRESH_DAYS 가 지난 역부터 받아 한 달 주기로 한 바퀴 돈다.
 MAX_STATIONS_PER_RUN = 250
+# 이만큼 연달아 도로망을 못 받으면 서버가 막힌 것으로 보고, 남은 역은 이번엔 추정치로만 채운다
+MAX_CONSECUTIVE_FETCH_FAILURES = 5
 REFRESH_DAYS = 30
 ROUTE_MARGIN_M = 300
 
@@ -169,19 +171,35 @@ def assign_to_stations(coords, stations):
 
 
 def fetch_walk_graph(station, radius_m, session=None):
-    session = session or requests.Session()
-    res = session.post(OVERPASS_URL, data={"data": overpass_query(station["lat"], station["lng"], radius_m)},
-                       timeout=120)
-    res.raise_for_status()
-    return build_graph(res.json())
+    query = overpass_query(station["lat"], station["lng"], radius_m)
+    urls = (OVERPASS_URL,) + tuple(u for u in OVERPASS_URLS if u != OVERPASS_URL)
+    return build_graph(overpass_post(query, session=session, urls=urls, timeout=120))
 
 
 def stations_due(pre_conn, names, now, refresh_days=REFRESH_DAYS):
-    """다시 계산할 역: 아직 없거나 refresh_days 가 지난 역, 오래된 순."""
-    last = dict(pre_conn.execute("SELECT station_name, MIN(updated_at) FROM walk_times GROUP BY station_name"))
+    """다시 계산할 역 (앞에서부터 먼저).
+
+    1) 아직 없는 역 2) 도로망을 못 받아 추정치만 있는 역 3) refresh_days 가 지난 역 (오래된 순).
+    추정치만 있는 역을 30일 동안 그대로 두면 Overpass 가 막혔던 날의 값이 한 달 남는다(2026-12-10).
+    """
+    last = {}
+    has_road = set()
+    for station, updated, method in pre_conn.execute(
+            "SELECT station_name, MIN(updated_at), method FROM walk_times GROUP BY station_name, method"):
+        last[station] = min(updated, last.get(station, updated))
+        if method == "osm":
+            has_road.add(station)
     cutoff = (now - timedelta(days=refresh_days)).isoformat(timespec="seconds")
-    due = [n for n in names if last.get(n) is None or last[n] < cutoff]
-    return sorted(due, key=lambda n: (last.get(n) or "", n))
+
+    def rank(name):
+        if name not in last:
+            return (0, "", name)
+        if name not in has_road:
+            return (1, last[name], name)
+        return (2, last[name], name)
+
+    due = [n for n in names if n not in last or n not in has_road or last[n] < cutoff]
+    return sorted(due, key=rank)
 
 
 def compute_walk_times(pre_conn, stations, limit_stations=MAX_STATIONS_PER_RUN, fetch=fetch_walk_graph,
@@ -195,15 +213,21 @@ def compute_walk_times(pre_conn, stations, limit_stations=MAX_STATIONS_PER_RUN, 
         names = names[:limit_stations]
     stamp = now.isoformat(timespec="seconds")
     written = 0
+    failures = 0
     for i, name in enumerate(names, 1):
         station, targets = groups[name]
         # 이 역에 묶인 단지 중 가장 먼 곳 + 여유만큼만 받아 다운로드량을 줄인다
         radius = max(haversine_m(station["lat"], station["lng"], lat, lng) for lat, lng in targets.values())
-        try:
-            nodes, adj = fetch(station, radius + ROUTE_MARGIN_M)
-        except Exception as e:  # 도로망을 못 받으면 추정치로라도 채운다
-            print(f"  - {name}: 도로망 실패({type(e).__name__}), 추정치 사용")
-            nodes, adj = {}, {}
+        nodes, adj = {}, {}
+        if failures < MAX_CONSECUTIVE_FETCH_FAILURES:
+            try:
+                nodes, adj = fetch(station, radius + ROUTE_MARGIN_M)
+                failures = 0
+            except Exception as e:  # 도로망을 못 받으면 추정치로라도 채운다 (다음 실행에서 다시 시도)
+                failures += 1
+                print(f"  - {name}: 도로망 실패({type(e).__name__}: {str(e)[:200]}), 추정치 사용")
+                if failures == MAX_CONSECUTIVE_FETCH_FAILURES:
+                    print(f"::warning::Overpass 가 {failures}번 연달아 실패해 이번 실행의 남은 역은 추정치로만 채웁니다")
         for key, (minutes, meters, method) in walk_from_station(nodes, adj, station, targets).items():
             pre_conn.execute(
                 """INSERT OR REPLACE INTO walk_times
@@ -214,7 +238,7 @@ def compute_walk_times(pre_conn, stations, limit_stations=MAX_STATIONS_PER_RUN, 
             written += 1
         pre_conn.commit()
         print(f"[{i}/{len(names)}] {name}: 단지 {len(targets)}곳")
-        if pause:
+        if pause and failures < MAX_CONSECUTIVE_FETCH_FAILURES:
             time.sleep(pause)
     return written
 
