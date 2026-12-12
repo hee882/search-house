@@ -34,7 +34,9 @@ OVERPASS_URLS = (OVERPASS_URL,) + tuple(u for u in WALK_OVERPASS_URLS if u != OV
 KAKAO_TRANSIT_URL = "https://dapi.kakao.com/v2/routing/publictraffic"
 CAPITAL_BBOX = (36.9, 126.3, 38.2, 127.9)  # 남, 서, 북, 동
 REFRESH_DAYS = 30
-SAMPLE_PAIRS = 50
+SAMPLE_PAIRS = 60
+# 대조는 실제 출퇴근 거리대만 본다. 60분이 넘으면 카카오가 버스·급행을 섞어 비교가 흐려진다
+SAMPLE_MIN_MINUTES, SAMPLE_MAX_MINUTES = 15, 60
 PASS_MARGIN_MIN = 5      # 설계 기준: 오차 5분 이내
 PASS_TARGET_SHARE = 0.8  # 설계 기준: 80% 이상
 
@@ -58,6 +60,16 @@ def ensure_schema(conn):
             kakao_minutes REAL NOT NULL,
             PRIMARY KEY (checked_at, from_station, to_station)
         );
+        -- 노선별 정차역 순서. 속도·대기 시간 보정을 Overpass 없이 다시 계산·검증할 수 있게 남긴다
+        CREATE TABLE IF NOT EXISTS transit_routes (
+            route TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            station TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lng REAL NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (route, seq)
+        );
         """
     )
 
@@ -72,6 +84,9 @@ def load_stations():
 
 
 def is_fresh(conn, now, refresh_days=REFRESH_DAYS):
+    """역→역 표와 노선 원본이 모두 있고 refresh_days 안에 만들어졌으면 True."""
+    if conn.execute("SELECT COUNT(*) FROM transit_routes").fetchone()[0] == 0:
+        return False
     row = conn.execute("SELECT MIN(updated_at) FROM station_times").fetchone()
     return bool(row and row[0] and row[0] >= (now - timedelta(days=refresh_days)).isoformat(timespec="seconds"))
 
@@ -99,6 +114,34 @@ def fetch_routes(session=None, attempts=2, pause=30):
     raise RuntimeError("Overpass 노선 조회 실패: " + " | ".join(errors))
 
 
+def write_routes(conn, routes, now):
+    """parse_routes 결과를 그대로 남긴다 (노선 이름이 겹치면 뒤에 #2 를 붙여 구분)."""
+    stamp = now.isoformat(timespec="seconds")
+    conn.execute("DELETE FROM transit_routes")
+    seen = {}
+    for name, stops in routes:
+        seen[name] = seen.get(name, 0) + 1
+        key = name if seen[name] == 1 else f"{name}#{seen[name]}"
+        conn.executemany("INSERT INTO transit_routes VALUES (?, ?, ?, ?, ?, ?)",
+                         [(key, i, st, lat, lng, stamp) for i, (st, lat, lng) in enumerate(stops)])
+    conn.commit()
+
+
+def load_routes(conn):
+    """write_routes 로 남긴 노선 → parse_routes 와 같은 모양."""
+    routes = {}
+    for key, station, lat, lng in conn.execute(
+            "SELECT route, station, lat, lng FROM transit_routes ORDER BY route, seq"):
+        routes.setdefault(key, []).append((station, lat, lng))
+    return [(key.split("#")[0], stops) for key, stops in routes.items()]
+
+
+def rebuild_from_db(conn, now):
+    """남겨 둔 노선으로 역→역 표만 다시 만든다 (속도·대기 시간 보정을 바꾼 뒤, 네트워크 없이)."""
+    adj, by_station = build_graph(load_routes(conn))
+    return write_station_times(conn, adj, by_station, now)
+
+
 def write_station_times(conn, adj, by_station, now):
     stamp = now.isoformat(timespec="seconds")
     conn.execute("DELETE FROM station_times")
@@ -113,9 +156,10 @@ def write_station_times(conn, adj, by_station, now):
 
 
 def sample_pairs(conn, count=SAMPLE_PAIRS, seed=None):
-    """대조할 역 쌍: 출퇴근 거리대(15~90분)에서 무작위로."""
+    """대조할 역 쌍: 출퇴근 거리대(15~60분)에서 무작위로."""
     rows = conn.execute(
-        "SELECT from_station, to_station, minutes FROM station_times WHERE minutes BETWEEN 15 AND 90"
+        "SELECT from_station, to_station, minutes FROM station_times WHERE minutes BETWEEN ? AND ?",
+        (SAMPLE_MIN_MINUTES, SAMPLE_MAX_MINUTES),
     ).fetchall()
     rng = random.Random(seed)
     return rng.sample(rows, min(count, len(rows)))
@@ -173,6 +217,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="역→역 소요시간 미리 계산 + 카카오 대조")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--rebuild-from-db", action="store_true",
+                        help="Overpass 없이 남겨 둔 노선으로 역→역 표만 다시 계산 (보정값을 바꾼 뒤)")
     args = parser.parse_args(argv)
 
     now = datetime.now()
@@ -180,7 +226,10 @@ def main(argv=None):
     conn = sqlite3.connect(PRECOMPUTED_DB_PATH)
     try:
         ensure_schema(conn)
-        if not args.validate_only:
+        if args.rebuild_from_db:
+            rows = rebuild_from_db(conn, now)
+            print(f"남겨 둔 노선으로 역→역 {rows}건 다시 계산")
+        elif not args.validate_only:
             if is_fresh(conn, now) and not args.force:
                 print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
                 return 0
@@ -191,6 +240,7 @@ def main(argv=None):
             if not routes:
                 print("::error::역→역 노선을 하나도 못 만들었습니다 (역 이름·정차 역할 확인 필요). 기존 표를 지우지 않습니다.")
                 return 1
+            write_routes(conn, routes, now)
             adj, by_station = build_graph(routes)
             rows = write_station_times(conn, adj, by_station, now)
             print(f"노선 {len(routes)}개, 역 {len(by_station)}곳, 역→역 {rows}건 저장")

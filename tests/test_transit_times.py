@@ -113,8 +113,34 @@ class ScriptTests(TestCase):
         self.now = datetime(2026, 12, 8, 1, 0)
 
     def _build(self):
-        adj, by_station = transit.build_graph(transit.parse_routes(sample_overpass(), KNOWN))
+        routes = transit.parse_routes(sample_overpass(), KNOWN)
+        btt.write_routes(self.conn, routes, self.now)
+        adj, by_station = transit.build_graph(routes)
         return btt.write_station_times(self.conn, adj, by_station, self.now)
+
+    def test_routes_round_trip_through_db(self):
+        routes = transit.parse_routes(sample_overpass(), KNOWN)
+        btt.write_routes(self.conn, routes, self.now)
+        self.assertEqual(sorted(btt.load_routes(self.conn)), sorted(routes))
+
+    def test_not_fresh_without_saved_routes(self):
+        self._build()
+        self.conn.execute("DELETE FROM transit_routes")
+        self.assertFalse(btt.is_fresh(self.conn, self.now))
+
+    def test_rebuild_from_saved_routes_without_network(self):
+        self._build()
+        before = self.conn.execute("SELECT * FROM station_times ORDER BY 1, 2").fetchall()
+        rows = btt.rebuild_from_db(self.conn, self.now)
+        self.assertEqual(rows, len(before))
+        self.assertEqual(self.conn.execute("SELECT * FROM station_times ORDER BY 1, 2").fetchall(), before)
+
+    def test_sample_pairs_stay_in_commute_range(self):
+        self.conn.executemany("INSERT INTO station_times VALUES (?,?,?,?,?)", [
+            ("a", "b", 10, 0, "t"), ("a", "c", 30, 0, "t"), ("a", "d", 59, 0, "t"), ("a", "e", 75, 0, "t"),
+        ])
+        picked = {p[1] for p in btt.sample_pairs(self.conn, count=10, seed=1)}
+        self.assertEqual(picked, {"c", "d"})
 
     def test_write_station_times_replaces_all_rows(self):
         first = self._build()

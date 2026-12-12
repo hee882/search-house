@@ -45,6 +45,9 @@ OVERPASS_PAUSE_SECONDS = 2  # 공용 Overpass 서버 이용 수칙(과도한 연
 MAX_STATIONS_PER_RUN = 250
 # 이만큼 연달아 도로망을 못 받으면 서버가 막힌 것으로 보고, 남은 역은 이번엔 추정치로만 채운다
 MAX_CONSECUTIVE_FETCH_FAILURES = 5
+# 공용 Overpass 는 IP 당 동시 처리 슬롯이 2개라, 실패하면 슬롯이 풀릴 때까지 기다렸다 이어 받는다.
+# (12/11 실행: 쉬지 않고 이어 묻다가 80역에서 연속 실패로 멈춤)
+FAILURE_BACKOFF_SECONDS = 60
 REFRESH_DAYS = 30
 ROUTE_MARGIN_M = 300
 
@@ -228,6 +231,8 @@ def compute_walk_times(pre_conn, stations, limit_stations=MAX_STATIONS_PER_RUN, 
                 print(f"  - {name}: 도로망 실패({type(e).__name__}: {str(e)[:200]}), 추정치 사용")
                 if failures == MAX_CONSECUTIVE_FETCH_FAILURES:
                     print(f"::warning::Overpass 가 {failures}번 연달아 실패해 이번 실행의 남은 역은 추정치로만 채웁니다")
+                elif pause:
+                    time.sleep(FAILURE_BACKOFF_SECONDS * failures)
         for key, (minutes, meters, method) in walk_from_station(nodes, adj, station, targets).items():
             pre_conn.execute(
                 """INSERT OR REPLACE INTO walk_times
