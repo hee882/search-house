@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib.walk import OVERPASS_URLS as WALK_OVERPASS_URLS, overpass_post  # noqa: E402
+from lib.transit import GRAPH_VERSION  # noqa: E402
 from lib.transit import (normalize_station_name, overpass_routes_query, parse_routes,  # noqa: E402
                          build_graph, times_from)
 
@@ -60,6 +61,7 @@ def ensure_schema(conn):
             kakao_minutes REAL NOT NULL,
             PRIMARY KEY (checked_at, from_station, to_station)
         );
+        CREATE TABLE IF NOT EXISTS transit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         -- 노선별 정차역 순서. 속도·대기 시간 보정을 Overpass 없이 다시 계산·검증할 수 있게 남긴다
         CREATE TABLE IF NOT EXISTS transit_routes (
             route TEXT NOT NULL,
@@ -136,10 +138,25 @@ def load_routes(conn):
     return [(key.split("#")[0], stops) for key, stops in routes.items()]
 
 
+def set_graph_version(conn, version):
+    conn.execute("INSERT OR REPLACE INTO transit_meta VALUES ('graph_version', ?)", (version,))
+    conn.commit()
+
+
+def needs_rebuild(conn):
+    """저장된 노선은 있는데 역→역 표가 예전 계산 규칙으로 만들어졌으면 True."""
+    if conn.execute("SELECT COUNT(*) FROM transit_routes").fetchone()[0] == 0:
+        return False
+    row = conn.execute("SELECT value FROM transit_meta WHERE key = 'graph_version'").fetchone()
+    return not row or row[0] != GRAPH_VERSION
+
+
 def rebuild_from_db(conn, now):
     """남겨 둔 노선으로 역→역 표만 다시 만든다 (속도·대기 시간 보정을 바꾼 뒤, 네트워크 없이)."""
     adj, by_station = build_graph(load_routes(conn))
-    return write_station_times(conn, adj, by_station, now)
+    rows = write_station_times(conn, adj, by_station, now)
+    set_graph_version(conn, GRAPH_VERSION)
+    return rows
 
 
 def write_station_times(conn, adj, by_station, now):
@@ -167,12 +184,16 @@ def sample_pairs(conn, count=SAMPLE_PAIRS, seed=None):
 
 def kakao_transit_minutes(session, api_key, origin, dest):
     """카카오 대중교통 경로 조회의 첫 경로 총 소요시간(분). 실패하면 None."""
-    res = session.get(
-        KAKAO_TRANSIT_URL,
-        headers={"Authorization": f"KakaoAK {api_key.strip()}"},
-        params={"start_x": origin["lng"], "start_y": origin["lat"], "end_x": dest["lng"], "end_y": dest["lat"]},
-        timeout=10,
-    )
+    try:
+        res = session.get(
+            KAKAO_TRANSIT_URL,
+            headers={"Authorization": f"KakaoAK {api_key.strip()}"},
+            params={"start_x": origin["lng"], "start_y": origin["lat"], "end_x": dest["lng"], "end_y": dest["lat"]},
+            timeout=10,
+        )
+    except requests.RequestException:
+        # 한 쌍이 시간 초과돼도 대조 전체가 죽지 않게 한다 (2026-12-12 실행이 대조 단계에서 실패로 끝남)
+        return None
     if res.status_code != 200:
         return None
     routes = res.json().get("routes") or []
@@ -231,7 +252,12 @@ def main(argv=None):
             print(f"남겨 둔 노선으로 역→역 {rows}건 다시 계산")
         elif not args.validate_only:
             if is_fresh(conn, now) and not args.force:
-                print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
+                if not needs_rebuild(conn):
+                    print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
+                    return 0
+                rows = rebuild_from_db(conn, now)
+                print(f"계산 규칙이 바뀌어({GRAPH_VERSION}) 저장된 노선으로 역→역 {rows}건 다시 계산")
+                validate(conn, stations_by_name, os.getenv("KAKAO_REST_API_KEY"), now)
                 return 0
             data = fetch_routes()
             routes = parse_routes(data, stations_by_name)
@@ -243,6 +269,7 @@ def main(argv=None):
             write_routes(conn, routes, now)
             adj, by_station = build_graph(routes)
             rows = write_station_times(conn, adj, by_station, now)
+            set_graph_version(conn, GRAPH_VERSION)
             print(f"노선 {len(routes)}개, 역 {len(by_station)}곳, 역→역 {rows}건 저장")
         validate(conn, stations_by_name, os.getenv("KAKAO_REST_API_KEY"), now)
     finally:
