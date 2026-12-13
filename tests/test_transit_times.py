@@ -170,6 +170,15 @@ class ScriptTests(TestCase):
         self.assertEqual((params["start_x"], params["start_y"]), (127.0, 37.5))
         session.get.return_value = mock.Mock(status_code=500)
         self.assertIsNone(btt.kakao_transit_minutes(session, "k", st, st))
+        session.get.side_effect = btt.requests.Timeout()
+        self.assertIsNone(btt.kakao_transit_minutes(session, "k", st, st))
+
+    def test_saved_routes_are_rebuilt_when_graph_rules_change(self):
+        self._build()
+        btt.set_graph_version(self.conn, "old")
+        self.assertTrue(btt.needs_rebuild(self.conn))
+        btt.set_graph_version(self.conn, transit.GRAPH_VERSION)
+        self.assertFalse(btt.needs_rebuild(self.conn))
 
     def test_validate_records_pairs_and_skips_without_key(self):
         self.assertIsNone(btt.validate(self.conn, {}, None, self.now))
@@ -220,3 +229,19 @@ class FetchRoutesTests(TestCase):
         session, _ = self._session([self.FakeResponse({}, 429)] * 6)
         with self.assertRaises(RuntimeError):
             btt.fetch_routes(session, pause=0)
+
+
+class RouteFamilyTests(TestCase):
+    def test_variants_of_one_line_share_a_family(self):
+        self.assertEqual(transit.route_family("서울 지하철 5호선: 방화 → 마천"), "서울 지하철 5호선")
+        self.assertEqual(transit.route_family("수도권 전철 1호선 경인·경원 계통: 인천 → 양주"), "수도권 전철 1호선")
+        self.assertEqual(transit.route_family("수도권 전철 1호선: 구로 → 동인천 급행"), "수도권 전철 1호선 급행")
+        self.assertEqual(transit.route_family("서울 지하철 9호선 급행: 김포공항 → 중앙보훈병원"), "서울 지하철 9호선 급행")
+        self.assertEqual(transit.route_family("신분당선"), "신분당선")
+
+    def test_no_transfer_penalty_between_branches_of_same_line(self):
+        routes = [("5호선: 방화 → 마천", [("가", 37.5, 127.0), ("나", 37.5, 127.01), ("다", 37.5, 127.02)]),
+                  ("5호선: 방화 → 상일동", [("나", 37.5, 127.01), ("라", 37.51, 127.01)])]
+        adj, by_station = transit.build_graph(routes)
+        times = transit.times_from(adj, by_station, "가")
+        self.assertEqual(times["라"][1], 0)  # 환승 0회

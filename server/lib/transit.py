@@ -27,7 +27,10 @@ LINE_SPEED_KMH = (
 )
 DEFAULT_SPEED_KMH = 33.0
 BOARD_WAIT_MIN = 3.0   # 처음 탈 때 평균 대기 (출근 시간대 배차 약 6분의 절반)
-TRANSFER_MIN = 6.0     # 갈아탈 때 걷기 + 대기
+# 갈아탈 때 걷기 + 대기. 2026-12-13 카카오 대조 50쌍으로 맞춤: 6분 → 4분 (15~60분 거리 5분 안 59% → 68%)
+TRANSFER_MIN = 4.0
+# 역→역 계산 규칙이 바뀌면 올린다. 저장된 노선으로 표를 다시 계산하게 된다 (Overpass 다시 안 받음)
+GRAPH_VERSION = "2026-12-13-family-transfer4"
 
 # 출퇴근에 쓰지 않는 장거리 열차는 그래프에서 뺀다
 EXCLUDED_ROUTE = re.compile(r"KTX|SRT|ITX|무궁화|새마을|누리로|Mugunghwa|Saemaeul")
@@ -127,12 +130,31 @@ def parse_routes(overpass_json, known):
     return routes
 
 
+def route_family(name):
+    """'서울 지하철 5호선: 방화 → 마천' → '서울 지하철 5호선'. 급행은 따로 ('… 급행').
+
+    OSM 은 같은 노선도 방향·운행 계통마다 relation 이 따로 있다. 그대로 노선으로 쓰면 지선이나
+    계통이 갈리는 역마다 '환승'이 생겨 시간이 부풀었다(2026-12-13 대조에서 확인).
+    """
+    base = (name or "").split(":", 1)[0].strip()
+    words = base.split()
+    if words and words[-1] == "계통":   # '1호선 경인·경원 계통' → '1호선'
+        words = words[:-2]
+    elif words and words[-1].endswith("계통"):
+        words = words[:-1]
+    base = " ".join(words)
+    if "급행" in (name or "") and "급행" not in base:
+        base = f"{base} 급행"
+    return base
+
+
 def build_graph(routes):
-    """노드 = (역 이름, 노선 이름). 같은 노선 인접 역은 양방향, 같은 역의 다른 노선끼리는 환승 간선."""
+    """노드 = (역 이름, 노선 계열). 같은 노선 인접 역은 양방향, 같은 역의 다른 노선끼리는 환승 간선."""
     adj = {}
     by_station = {}
-    for name, stops in routes:
-        speed = line_speed_kmh(name)
+    for route_name, stops in routes:
+        speed = line_speed_kmh(route_name)
+        name = route_family(route_name)
         for (a, alat, alng), (b, blat, blng) in zip(stops, stops[1:]):
             minutes = segment_minutes(alat, alng, blat, blng, speed)
             for u, v in (((a, name), (b, name)), ((b, name), (a, name))):
