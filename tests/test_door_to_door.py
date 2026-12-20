@@ -111,7 +111,7 @@ class OptimizeDoorToDoorTests(TestCase):
 
     def test_public_uses_precomputed_door_to_door_without_api(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)) as geocode, \
-                mock.patch.object(main, "get_kakao_commute", return_value=(99, 1.0)) as commute:
+                mock.patch.object(main, "get_kakao_commute", return_value=(99, 1.0, True)) as commute:
             results = self._optimize("public")
 
         ga = results["가단지"]
@@ -125,12 +125,19 @@ class OptimizeDoorToDoorTests(TestCase):
         self.assertEqual(commute.call_count, 2)
         self.assertIsNone(results["나단지"]["commute_detail_1"])
         self.assertEqual(results["나단지"]["commute_morning_1"], 99)
+        # 사전계산 도어투도어도 표정속도·도보 추정을 포함하므로 추정으로 표시한다
+        self.assertTrue(ga["commute_estimated_1"])
+        self.assertEqual(ga["commute_source_1"], "precomputed")
+        self.assertTrue(results["나단지"]["commute_estimated_1"])
+        self.assertEqual(results["나단지"]["commute_source_1"], "estimate")
 
     def test_car_still_uses_routing(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(40, 1.0)) as commute, \
+                mock.patch.object(main, "get_kakao_commute", return_value=(40, 1.0, False)) as commute, \
                 mock.patch.object(main, "is_realtime_routing_available", return_value=False):
             results = self._optimize("car")
         self.assertEqual(commute.call_count, 4)
         self.assertIsNone(results["가단지"]["commute_detail_1"])
         self.assertEqual(results["가단지"]["commute_morning_1"], 40)
+        self.assertFalse(results["가단지"]["commute_estimated_1"])
+        self.assertEqual(results["가단지"]["commute_source_1"], "kakao_api")

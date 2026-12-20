@@ -794,7 +794,7 @@ def add_morning_slots(results, workplaces, profiles, depart_hhmm, now):
         item, index, hhmm, am, w_lat, w_lng, transport = entry
         if hhmm == am:
             return item[f"commute_morning_{index}"]
-        minutes, _ = get_kakao_commute(CACHE_DB_PATH, item['lat'], item['lng'], w_lat, w_lng,
+        minutes, _, _ = get_kakao_commute(CACHE_DB_PATH, item['lat'], item['lng'], w_lat, w_lng,
                                        transport, departure_time=departure_stamp(now, hhmm))
         return minutes
 
@@ -909,21 +909,32 @@ def _measure_commute(plan, spot, now):
 
     times = []
     details = []
+    estimated = []
+    sources = []
     for index, ((w_lat, w_lng), profile, (am, pm)) in enumerate(
             zip(plan["workplaces"], plan["profiles"], plan["depart_hhmm"])):
         d2d = _public_door_to_door(plan, spot, index)
         details.append(d2d[1] if d2d else None)
         if d2d:
             # 전철 시간은 출근·퇴근 방향이 같다고 본다 (시간대별 차이는 다음 단계)
+            # 사전계산값도 표정속도·도보 추정을 포함하므로 추정으로 표시한다.
             times.append((d2d[0], d2d[0]))
+            estimated.append(True)
+            sources.append("precomputed")
             continue
         # 출근·퇴근 모두 사용자가 고른 출발 시각 기준
-        morning, _ = get_kakao_commute(CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
-                                       profile.transport, departure_time=departure_stamp(now, am))
-        evening, _ = get_kakao_commute(CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
-                                       profile.transport, departure_time=departure_stamp(now, pm))
+        morning, _, morning_estimated = get_kakao_commute(
+            CACHE_DB_PATH, spot['lat'], spot['lng'], w_lat, w_lng,
+            profile.transport, departure_time=departure_stamp(now, am))
+        evening, _, evening_estimated = get_kakao_commute(
+            CACHE_DB_PATH, w_lat, w_lng, spot['lat'], spot['lng'],
+            profile.transport, departure_time=departure_stamp(now, pm))
         times.append((morning, evening))
+        estimated.append(morning_estimated or evening_estimated)
+        sources.append("estimate" if (morning_estimated or evening_estimated) else "kakao_api")
     spot['commute_details'] = details
+    spot['commute_estimated'] = estimated
+    spot['commute_sources'] = sources
     return spot, times
 
 
@@ -965,6 +976,8 @@ def _build_result(spot, commute_times, request):
     else:
         price_label = "전세" if spot['avg_rent'] == 0 else "월세"
     details = spot.get('commute_details') or []
+    estimated = spot.get('commute_estimated') or []
+    sources = spot.get('commute_sources') or []
     return {
         "name": spot['name'], "lat": spot['lat'], "lng": spot['lng'],
         "coord_precise": spot['coord_precise'],
@@ -981,6 +994,12 @@ def _build_result(spot, commute_times, request):
         # 대중교통 도어투도어 내역 (단지 근처 역, 회사 근처 역, 도보·탑승 분, 환승). 없으면 null
         "commute_detail_1": details[0] if details else None,
         "commute_detail_2": details[1] if len(details) > 1 else None,
+        # 소요시간이 실측(카카오 길찾기 응답)이 아니라 추정인지와 그 출처.
+        # 클라이언트는 추정일 때 '추정' 배지를 붙인다.
+        "commute_estimated_1": bool(estimated[0]) if estimated else True,
+        "commute_estimated_2": bool(estimated[1]) if len(estimated) > 1 else False,
+        "commute_source_1": sources[0] if sources else "estimate",
+        "commute_source_2": sources[1] if len(sources) > 1 else None,
         "complexes": [{
             "name": spot['name'], "dong": spot['dong'], "rent_type": price_label,
             "display_price_label": price_label,

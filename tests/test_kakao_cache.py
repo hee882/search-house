@@ -143,7 +143,7 @@ class SchemaInitializationTests(CacheTestCase):
 
         init = self._spy_on_initialization()
         with self.assertNoLogs(kakao_api.logger, level="ERROR"):
-            duration, _ = self._commute()
+            duration, _, _ = self._commute()
             self._commute()
 
         self.assertEqual(init.call_count, 1)

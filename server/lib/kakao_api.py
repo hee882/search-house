@@ -85,6 +85,7 @@ def _initialize_schema(db_path):
                 from_lat REAL, from_lng REAL, to_lat REAL, to_lng REAL,
                 transport_mode TEXT, cache_key TEXT,
                 duration_min INTEGER, distance_km REAL, updated_at REAL,
+                is_estimated INTEGER,
                 PRIMARY KEY (from_lat, from_lng, to_lat, to_lng, transport_mode, cache_key)
             )
         ''')
@@ -92,6 +93,9 @@ def _initialize_schema(db_path):
         if "updated_at" not in columns:
             conn.execute("ALTER TABLE commute_cache_v3 ADD COLUMN updated_at REAL")
             conn.execute("UPDATE commute_cache_v3 SET updated_at = ? WHERE updated_at IS NULL", (now,))
+        if "is_estimated" not in columns:
+            # 추정 여부를 모르는 기존 행은 NULL 로 남고, 조회 때 추정으로 취급한다
+            conn.execute("ALTER TABLE commute_cache_v3 ADD COLUMN is_estimated INTEGER")
         # cache_key에 출발 날짜가 들어가 매주 새 행이 쌓이므로, 지우지 않으면 테이블이 계속 커진다
         conn.execute(
             "DELETE FROM commute_cache_v3 WHERE updated_at IS NULL OR updated_at < ?",
@@ -298,8 +302,11 @@ def estimate_commute(from_lat, from_lng, to_lat, to_lng, transport_mode='car', h
 
 
 def get_kakao_commute(db_path, from_lat, from_lng, to_lat, to_lng, transport_mode='car', departure_time=None, goal_arrive_time=None):
-    """
-    카카오 모빌리티 API를 통해 정밀 통근 시간을 반환 (시뮬레이션 포함).
+    """정밀 통근 시간 (분, km, 추정 여부) 를 반환한다.
+
+    추정 여부가 False 인 경우는 카카오 길찾기 API가 실제로 답한 자차 경로뿐이다.
+    대중교통(거리 추정)과 API 실패 시 대체값은 True 로, 호출한 쪽이
+    사용자에게 '추정'으로 표시할 수 있게 한다.
     """
     f_lat, f_lng = round(from_lat, 4), round(from_lng, 4)
     t_lat, t_lng = round(to_lat, 4), round(to_lng, 4)
@@ -308,14 +315,14 @@ def get_kakao_commute(db_path, from_lat, from_lng, to_lat, to_lng, transport_mod
     cache_key = departure_time if departure_time else f"arrive_{goal_arrive_time}"
     try:
         cache = _run_cache_query(db_path, '''
-            SELECT duration_min, distance_km FROM commute_cache_v3
+            SELECT duration_min, distance_km, is_estimated FROM commute_cache_v3
             WHERE from_lat = ? AND from_lng = ? AND to_lat = ? AND to_lng = ?
             AND transport_mode = ? AND cache_key = ?
             AND updated_at IS NOT NULL AND updated_at >= ?
         ''', (f_lat, f_lng, t_lat, t_lng, transport_mode, cache_key,
               datetime.now().timestamp() - CACHE_TTL_SECONDS))
         if cache:
-            return cache[0], cache[1]
+            return cache[0], cache[1], True if cache[2] is None else bool(cache[2])
     except Exception as e:
         logger.error(f"Cache lookup error: {e}")
 
@@ -352,18 +359,19 @@ def get_kakao_commute(db_path, from_lat, from_lng, to_lat, to_lng, transport_mod
         if res: duration, distance = res
 
     # 3. Fallback (API 실패 혹은 대중교통)
-    if not duration:
+    is_estimated = not duration
+    if is_estimated:
         duration, distance = estimate_commute(from_lat, from_lng, to_lat, to_lng, transport_mode, current_hour)
 
     # 4. 결과 캐싱 (TTL 만료된 기존 행은 새 값으로 갱신해야 하므로 REPLACE 사용)
     try:
         _run_cache_query(db_path, '''
             INSERT OR REPLACE INTO commute_cache_v3
-            (from_lat, from_lng, to_lat, to_lng, transport_mode, cache_key, duration_min, distance_km, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (f_lat, f_lng, t_lat, t_lng, transport_mode, cache_key, duration, distance, datetime.now().timestamp()),
+            (from_lat, from_lng, to_lat, to_lng, transport_mode, cache_key, duration_min, distance_km, updated_at, is_estimated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (f_lat, f_lng, t_lat, t_lng, transport_mode, cache_key, duration, distance, datetime.now().timestamp(), int(is_estimated)),
             write=True)
     except Exception as e:
         logger.error(f"Cache save error: {e}")
 
-    return duration, distance
+    return duration, distance, is_estimated
