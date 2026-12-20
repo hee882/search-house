@@ -116,7 +116,7 @@ class OptimizeDepartTimeTests(TestCase):
                       departure_time=None, goal_arrive_time=None):
         # 출발 시각(HHMM)에 따라 값이 달라지게 해서 어느 시각이 쓰였는지 결과로 확인한다
         hhmm = int(departure_time[8:12])
-        return hhmm // 10, 10.0
+        return hhmm // 10, 10.0, False
 
     def test_commute_uses_selected_departure_times(self):
         with mock.patch.object(main, "get_kakao_commute", side_effect=self._fake_commute) as commute, \
@@ -161,7 +161,7 @@ class OptimizeDepartTimeTests(TestCase):
             self.assertEqual(item["commute_slots_1"], [])
 
     def test_default_request_without_new_fields_still_works(self):
-        with mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0)), \
+        with mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0, False)), \
                 mock.patch.object(main, "is_realtime_routing_available", return_value=False):
             payload = self._optimize()
         self.assertEqual(len(payload["results"]), 2)

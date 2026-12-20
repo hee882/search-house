@@ -10,6 +10,8 @@ from datetime import datetime
 from dotenv import load_dotenv
 
 from lib import deal_store
+from lib.collection_pass import (DEFAULT_MAX_RUNTIME_SECONDS, CollectionUnit,
+                                 collect_units)
 from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
 
 load_dotenv()
@@ -72,7 +74,7 @@ def parse_int(val):
     except:
         return 0
 
-def fetch_and_save_rent(city_code, deal_ymd):
+def fetch_and_save_rent(city_code, deal_ymd, timeout=10):
     """한 지역·한 달을 수집해 (저장 건수, 건너뛴 건수) 를 돌려준다. API 오류는 MolitApiError."""
     session = requests.Session()
     retry = Retry(
@@ -98,7 +100,7 @@ def fetch_and_save_rent(city_code, deal_ymd):
         }
 
         try:
-            response = session.get(API_URL, params=params, timeout=10)
+            response = session.get(API_URL, params=params, timeout=timeout)
             response.raise_for_status()
         except requests.exceptions.RequestException as e:
             raise MolitApiError("HTTP", f"page {page_no}: {mask_service_key(e)}") from None
@@ -229,8 +231,13 @@ def plan_target_months(target_month, months, backfill=2):
     return planned
 
 
-def run_collector(target_month=None, months=3, backfill=2):
-    """수집을 실행하고 종료 코드를 돌려준다 (0: 전부 성공, 1: 실패 있음)."""
+def run_collector(target_month=None, months=3, backfill=2,
+                  max_runtime_seconds=DEFAULT_MAX_RUNTIME_SECONDS, clock=None):
+    """수집을 실행하고 종료 코드를 돌려준다 (0: 전부 성공, 1: 실패 있음).
+
+    실패한 지역·월은 전체 수집 뒤 타임아웃 30초로 한 번 더 시도하고,
+    전체 실행 시간 상한(기본 2시간)을 넘기면 남은 단위를 실패로 기록한다.
+    """
     if not API_KEY:
         print("Error: DATA_API_KEY not found in environment.")
         return 1
@@ -246,34 +253,24 @@ def run_collector(target_month=None, months=3, backfill=2):
 
     print(f"Starting Rent data collection for {', '.join(target_months)}...")
 
-    succeeded = 0
-    failed = 0
-    skipped = 0
-    grand_total = 0
-    try:
-        for deal_ymd in target_months:
-            total_new = 0
-            for province, cities in regions.items():
-                print(f"[{deal_ymd}] Processing {province}...")
-                for city_name, code in cities.items():
-                    try:
-                        new_records, skipped_rows = fetch_and_save_rent(code, deal_ymd)
-                    except MolitApiError as e:
-                        failed += 1
-                        print(f"  - {city_name} ({code}): FAILED [{e.code}] {e.message}")
-                        continue
-                    except Exception as e:
-                        failed += 1
-                        print(f"  - An error occurred while processing {city_name} ({code}): {mask_service_key(e)}")
-                        continue
-                    succeeded += 1
-                    skipped += skipped_rows
-                    total_new += new_records
-                    print(f"  - {city_name}: {new_records} rent records saved/updated.")
-            print(f"[{deal_ymd}] {total_new} rent records saved/updated.")
-            grand_total += total_new
+    units = [
+        CollectionUnit(deal_ymd, province, city_name, code)
+        for deal_ymd in target_months
+        for province, cities in regions.items()
+        for city_name, code in cities.items()
+    ]
 
-        print(f"Finished. Total {grand_total} rent records saved/updated in DB.")
+    stats = None
+    try:
+        kwargs = {"max_runtime_seconds": max_runtime_seconds}
+        if clock is not None:
+            kwargs["clock"] = clock
+        stats = collect_units(
+            units,
+            lambda unit, timeout: fetch_and_save_rent(unit.code, unit.deal_ymd, timeout=timeout),
+            **kwargs,
+        )
+        print(f"Finished. Total {stats.total_records} rent records saved/updated in DB.")
     finally:
         # WAL 모드에서는 변경분이 -wal 파일에 남을 수 있다.
         # CI가 커밋하는 것은 DB 본체뿐이므로 종료 전에 합쳐준다.
@@ -284,11 +281,13 @@ def run_collector(target_month=None, months=3, backfill=2):
         except Exception as e:
             print(f"WAL checkpoint failed: {e}")
 
-    print(f"Summary: {succeeded} region-months succeeded, {failed} failed, {skipped} rows skipped.")
+    if stats is not None:
+        for line in stats.summary_lines():
+            print(line)
 
     # API가 오류에도 HTTP 200 을 주기 때문에 여기서 실패로 끝내지 않으면
     # 워크플로가 성공으로 보여 수집 중단을 알아채지 못한다.
-    return 1 if failed else 0
+    return 1 if (stats is None or stats.failed) else 0
 
 
 def main(argv=None):
@@ -298,9 +297,13 @@ def main(argv=None):
                         help="How many recent months to re-collect when --month is omitted (default 3).")
     parser.add_argument("--backfill", type=int, default=2,
                         help="계약구분이 비어 있는 예전 달을 이번 실행에 몇 달 더 받을지 (기본 2, 0이면 끔).")
+    parser.add_argument("--max-runtime-minutes", type=int,
+                        default=DEFAULT_MAX_RUNTIME_SECONDS // 60,
+                        help="전체 실행 시간 상한(분). 넘기면 남은 지역·월을 실패로 기록한다 (기본 120).")
     args = parser.parse_args(argv)
 
-    return run_collector(target_month=args.month, months=args.months, backfill=args.backfill)
+    return run_collector(target_month=args.month, months=args.months, backfill=args.backfill,
+                         max_runtime_seconds=args.max_runtime_minutes * 60)
 
 
 if __name__ == "__main__":

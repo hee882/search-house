@@ -107,11 +107,13 @@ class CollectorHarness(TestCase):
             self.addCleanup(patcher.stop)
 
         self.requests_made = []
+        self.timeouts = []
 
     def collect(self, responder, argv=None, **kwargs):
         """responder(params) 가 돌려준 응답으로 수집을 실행하고 (종료 코드, 출력) 을 돌려준다."""
         def fake_get(url, params=None, timeout=None):
             self.requests_made.append(dict(params))
+            self.timeouts.append(timeout)
             return responder(params)
 
         output = io.StringIO()
@@ -427,7 +429,8 @@ class CollectorFailureReportingTests(CollectorHarness):
         code, _ = self.collect(responder, target_month="202608")
 
         self.assertEqual(code, 1)
-        self.assertEqual([request["LAWD_CD"] for request in self.requests_made], ["11680", "11650"])
+        # 실패한 강남구는 전체 수집 뒤 2차 패스에서 한 번 더 시도한다
+        self.assertEqual([request["LAWD_CD"] for request in self.requests_made], ["11680", "11650", "11680"])
         self.assertEqual(self.query("SELECT city_code FROM transactions"), [("11650",)])
 
     def test_cli_entry_point_returns_nonzero_on_error(self):
@@ -518,6 +521,79 @@ class CollectorFailureReportingTests(CollectorHarness):
 
         self.assertEqual(code, 1)
         self.assertTrue(any("wal_checkpoint" in statement for statement in statements))
+
+
+
+class CollectorRetryPassTests(CollectorHarness):
+    def test_failed_region_recovers_on_retry_with_longer_timeout(self):
+        attempts = {"11650": 0}
+
+        def responder(params):
+            if params["LAWD_CD"] == "11650":
+                attempts["11650"] += 1
+                if attempts["11650"] == 1:
+                    return FakeResponse(QUOTA_EXCEEDED_XML)
+                return FakeResponse(ok_response([trade_item(8, 2, "61,000", apt_seq="11650-7")]))
+            return FakeResponse(ok_response([trade_item(8, 1, "60,000")]))
+
+        code, output = self.collect(responder, target_month="202608")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(attempts["11650"], 2)
+        # 1차 패스는 10초, 2차 패스만 30초 타임아웃을 쓴다
+        self.assertEqual(self.timeouts, [10, 10, 30])
+        self.assertIn("Retry pass: 1/1 previously failed region-months recovered.", output)
+        self.assertIn("Summary: 2 region-months succeeded, 0 failed, 0 rows skipped.", output)
+        self.assertEqual(
+            sorted(row[0] for row in self.query("SELECT city_code FROM transactions")),
+            ["11650", "11680"],
+        )
+
+    def test_still_failing_region_is_listed_in_summary(self):
+        code, output = self.collect(
+            lambda params: FakeResponse(QUOTA_EXCEEDED_XML)
+            if params["LAWD_CD"] == "11650"
+            else FakeResponse(ok_response([])),
+            target_month="202608",
+        )
+
+        self.assertEqual(code, 1)
+        self.assertIn("Failed region-months:", output)
+        self.assertIn("- 202608 서울 서초구 (11650): [22]", output)
+        self.assertIn("Retry pass: 0/1 previously failed region-months recovered.", output)
+
+    def test_time_budget_stops_remaining_units_and_lists_them(self):
+        # 첫 단위 수집 중에 시간이 다 된 것으로 만든다
+        clock_values = iter([0.0, 0.0, 100.0, 100.0, 100.0])
+        code, output = self.collect(
+            lambda params: FakeResponse(ok_response([])),
+            target_month="202608",
+            max_runtime_seconds=10,
+            clock=lambda: next(clock_values),
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests_made), 1)
+        self.assertIn("Time budget (10s) exceeded; 1 region-months not attempted.", output)
+        self.assertIn("- 202608 서울 서초구 (11650): [TIME_BUDGET_EXCEEDED]", output)
+        self.assertIn("Summary: 1 region-months succeeded, 1 failed, 0 rows skipped.", output)
+
+    def test_retry_pass_respects_time_budget(self):
+        # 1차 패스에서는 시간이 남고, 2차 패스 직전에 상한을 넘긴다
+        clock_values = iter([0.0, 0.0, 0.0, 100.0])
+        code, output = self.collect(
+            lambda params: FakeResponse(QUOTA_EXCEEDED_XML)
+            if params["LAWD_CD"] == "11650"
+            else FakeResponse(ok_response([])),
+            target_month="202608",
+            max_runtime_seconds=10,
+            clock=lambda: next(clock_values),
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests_made), 2)
+        self.assertIn("retry skipped, time budget exceeded", output)
+        self.assertIn("- 202608 서울 서초구 (11650): [22]", output)
 
 
 class RentCollectorFailureReportingTests(CollectorHarness):

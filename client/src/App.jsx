@@ -29,6 +29,15 @@ const fetchWithTimeout = async (url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
   }
 };
 
+// 소요시간이 실측 경로 응답이 아니라 추정일 때 붙이는 배지
+function EstimateBadge({ estimated }) {
+  if (!estimated) return null;
+  return (
+    <span className="px-1 py-px rounded bg-amber-100 text-amber-700 border border-amber-200 text-[8px] font-black leading-none"
+      title="실측 경로가 아닌 추정치입니다">추정</span>
+  );
+}
+
 function App() {
   const isMobile = useIsMobile();
   const [mapCenter] = useState({ lat: 37.5665, lng: 126.9780 });
@@ -572,6 +581,7 @@ function App() {
                           <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all ${getTimeStatus(spot.commute_time_1).bg} ${getTimeStatus(spot.commute_time_1).border}`}>
                             {inputs.user1.transport === 'car' ? <Car size={10} className={getTimeStatus(spot.commute_time_1).color} /> : <Bus size={10} className={getTimeStatus(spot.commute_time_1).color} />}
                             <span className={`text-[11px] font-black ${getTimeStatus(spot.commute_time_1).color}`}>나: {spot.commute_time_1}분</span>
+                            <EstimateBadge estimated={spot.commute_estimated_1} />
                             <div className="flex gap-1.5 ml-1.5 pl-1.5 border-l border-gray-200">
                               <div className="flex items-center gap-0.5">
                                 <ArrowUpRight size={10} className="text-blue-500" />
@@ -587,6 +597,7 @@ function App() {
                             <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all ${getTimeStatus(spot.commute_time_2).bg} ${getTimeStatus(spot.commute_time_2).border}`}>
                               {inputs.user2.transport === 'car' ? <Car size={10} className={getTimeStatus(spot.commute_time_2).color} /> : <Bus size={10} className={getTimeStatus(spot.commute_time_2).color} />}
                               <span className={`text-[11px] font-black ${getTimeStatus(spot.commute_time_2).color}`}>짝: {spot.commute_time_2}분</span>
+                              <EstimateBadge estimated={spot.commute_estimated_2} />
                               <div className="flex gap-1.5 ml-1.5 pl-1.5 border-l border-gray-200">
                                 <div className="flex items-center gap-0.5">
                                   <ArrowUpRight size={10} className="text-blue-500" />
@@ -714,6 +725,7 @@ function App() {
                 <div className={`flex items-center gap-2 whitespace-nowrap ${mode === 'couple' ? 'flex-wrap' : ''}`}>
                   <div className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] font-black ${getTimeStatus(spot.commute_time_1).bg} ${getTimeStatus(spot.commute_time_1).color} border ${getTimeStatus(spot.commute_time_1).border}`}>
                     {inputs.user1.transport === 'car' ? <Car size={12} /> : <Bus size={12} />} {mode === 'couple' ? '나: ' : ''}{spot.commute_time_1}분
+                    <EstimateBadge estimated={spot.commute_estimated_1} />
                     <span className="opacity-60 ml-1.5 pl-1.5 border-l border-gray-200 flex gap-1">
                       <span className="flex items-center gap-0.5"><ArrowUpRight size={8} /> {spot.commute_morning_1}</span>
                       <span className="flex items-center gap-0.5"><ArrowDownLeft size={8} /> {spot.commute_evening_1}</span>
@@ -722,6 +734,7 @@ function App() {
                   {mode === 'couple' && spot.commute_time_2 > 0 && (
                     <div className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] font-black ${getTimeStatus(spot.commute_time_2).bg} ${getTimeStatus(spot.commute_time_2).color} border ${getTimeStatus(spot.commute_time_2).border}`}>
                       {inputs.user2.transport === 'car' ? <Car size={12} /> : <Bus size={12} />} 짝: {spot.commute_time_2}분
+                      <EstimateBadge estimated={spot.commute_estimated_2} />
                       <span className="opacity-60 ml-1.5 pl-1.5 border-l border-gray-200 flex gap-1">
                         <span className="flex items-center gap-0.5"><ArrowUpRight size={8} /> {spot.commute_morning_2}</span>
                         <span className="flex items-center gap-0.5"><ArrowDownLeft size={8} /> {spot.commute_evening_2}</span>

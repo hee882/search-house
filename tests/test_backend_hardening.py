@@ -73,12 +73,13 @@ class ConfigurationHardeningTests(TestCase):
 
     def test_public_transport_uses_fallback_without_car_api_call(self):
         with TemporaryDirectory() as tmp, mock.patch.object(kakao_api, "call_kakao_api") as call:
-            duration, distance = kakao_api.get_kakao_commute(
+            duration, distance, estimated = kakao_api.get_kakao_commute(
                 str(Path(tmp) / "cache.db"), 37.5, 127.0, 37.6, 127.1,
                 transport_mode="public", departure_time="202601010800"
             )
         self.assertGreater(duration, 0)
         self.assertGreater(distance, 0)
+        self.assertTrue(estimated)
         call.assert_not_called()
 
     def test_precise_coordinate_cache_isolated_by_city_code(self):
@@ -128,18 +129,20 @@ class CommuteCacheTests(TestCase):
         with TemporaryDirectory() as tmp:
             db_path = str(Path(tmp) / "cache.db")
             self._stale_row(db_path, 999, datetime.now().timestamp())
-            duration, distance = kakao_api.get_kakao_commute(
+            duration, distance, estimated = kakao_api.get_kakao_commute(
                 db_path, 37.5, 127.0, 37.6, 127.1,
                 transport_mode="public", departure_time="202601010800",
             )
         self.assertEqual((duration, distance), (999, 1.0))
+        # 추정 여부를 모르는 기존 캐시 행은 추정으로 취급한다
+        self.assertTrue(estimated)
 
     def test_expired_cache_entry_is_replaced_not_ignored(self):
         with TemporaryDirectory() as tmp:
             db_path = str(Path(tmp) / "cache.db")
             expired = datetime.now().timestamp() - (kakao_api.CACHE_TTL_SECONDS + 60)
             self._stale_row(db_path, 999, expired)
-            duration, _ = kakao_api.get_kakao_commute(
+            duration, _, _ = kakao_api.get_kakao_commute(
                 db_path, 37.5, 127.0, 37.6, 127.1,
                 transport_mode="public", departure_time="202601010800",
             )

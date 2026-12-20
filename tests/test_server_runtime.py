@@ -585,7 +585,7 @@ class KakaoIsolationTests(TestCase):
         with TemporaryDirectory() as tmp:
             cache_path = str(Path(tmp) / "cache.db")
             coords = kakao_api.get_precise_coordinates(cache_path, "단지A", "역삼동", CITY_CODE)
-            duration, _ = kakao_api.get_kakao_commute(
+            duration, _, _ = kakao_api.get_kakao_commute(
                 cache_path, 37.5, 127.03, 37.5665, 126.978,
                 transport_mode="car", goal_arrive_time="0800",
             )
@@ -644,7 +644,7 @@ class OptimizeRuntimeTests(TestCase):
 
     def test_cache_functions_receive_cache_db_path(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)) as geocode, \
-                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0)) as commute:
+                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0, False)) as commute:
             payload = self._optimize()
 
         self.assertEqual(len(payload["results"]), 3)
@@ -688,7 +688,7 @@ class OptimizeRuntimeTests(TestCase):
             return (37.5012, 127.0396) if apt_name == "정밀단지" else (None, None)
 
         with mock.patch.object(main, "get_precise_coordinates", side_effect=geocode), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0)):
+                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0, False)):
             payload = self._optimize()
 
         results = {item["name"]: item for item in payload["results"]}
@@ -705,7 +705,7 @@ class OptimizeRuntimeTests(TestCase):
 
     def test_existing_response_fields_are_kept(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0)):
+                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0, False)):
             payload = self._optimize()
 
         self.assertEqual(set(payload["meta"]), {"realtime_routing", "resident_type"})
@@ -720,7 +720,7 @@ class OptimizeRuntimeTests(TestCase):
 
     def test_repeated_request_reuses_aggregate(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0)), \
+                mock.patch.object(main, "get_kakao_commute", return_value=(30, 10.0, False)), \
                 mock.patch.object(main, "_query_complex_rows", wraps=main._query_complex_rows) as query:
             first = self._optimize()
             second = self._optimize()

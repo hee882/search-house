@@ -63,7 +63,7 @@ class CompareTests(TestCase):
 
     def test_keeps_user_order_ranks_and_flags_budget(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(50, 1.0)):
+                mock.patch.object(main, "get_kakao_commute", return_value=(50, 1.0, False)):
             response = self._compare([ref("나단지"), ref("가단지")])
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
@@ -82,7 +82,7 @@ class CompareTests(TestCase):
 
     def test_reports_missing_and_dedupes(self):
         with mock.patch.object(main, "get_precise_coordinates", return_value=(None, None)), \
-                mock.patch.object(main, "get_kakao_commute", return_value=(50, 1.0)):
+                mock.patch.object(main, "get_kakao_commute", return_value=(50, 1.0, False)):
             response = self._compare([ref("가단지"), ref("가단지"), ref("드문단지"), ref("없는단지", city="41135")])
         body = response.json()
         self.assertEqual([item["name"] for item in body["results"]], ["가단지"])
