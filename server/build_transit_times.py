@@ -173,13 +173,24 @@ def write_station_times(conn, adj, by_station, now):
 
 
 def sample_pairs(conn, count=SAMPLE_PAIRS, seed=None):
-    """대조할 역 쌍: 출퇴근 거리대(15~60분)에서 무작위로."""
+    """대조할 역 쌍: 출퇴근 거리대(15~60분)에서 무작위로, 아직 대조 안 한 쌍부터.
+
+    매일 밤 새 쌍이 쌓여야 보정에 쓸 표본이 늘어난다.
+    """
     rows = conn.execute(
-        "SELECT from_station, to_station, minutes FROM station_times WHERE minutes BETWEEN ? AND ?",
+        "SELECT st.from_station, st.to_station, st.minutes, "
+        "EXISTS (SELECT 1 FROM transit_validation v "
+        "        WHERE v.from_station = st.from_station AND v.to_station = st.to_station) "
+        "FROM station_times st WHERE st.minutes BETWEEN ? AND ?",
         (SAMPLE_MIN_MINUTES, SAMPLE_MAX_MINUTES),
     ).fetchall()
     rng = random.Random(seed)
-    return rng.sample(rows, min(count, len(rows)))
+    fresh = [r[:3] for r in rows if not r[3]]
+    seen = [r[:3] for r in rows if r[3]]
+    picked = rng.sample(fresh, min(count, len(fresh)))
+    if len(picked) < count:
+        picked += rng.sample(seen, min(count - len(picked), len(seen)))
+    return picked
 
 
 def kakao_transit_minutes(session, api_key, origin, dest):
@@ -253,7 +264,9 @@ def main(argv=None):
         elif not args.validate_only:
             if is_fresh(conn, now) and not args.force:
                 if not needs_rebuild(conn):
-                    print("역→역 시간이 30일 안에 계산돼 있어 건너뜁니다.")
+                    # 표는 그대로 두고 카카오 대조만 매일 쌓는다 (하루 60건, 무료 한도 안)
+                    print("역→역 시간이 30일 안에 계산돼 있어 표는 그대로 두고 대조만 합니다.")
+                    validate(conn, stations_by_name, os.getenv("KAKAO_REST_API_KEY"), now)
                     return 0
                 rows = rebuild_from_db(conn, now)
                 print(f"계산 규칙이 바뀌어({GRAPH_VERSION}) 저장된 노선으로 역→역 {rows}건 다시 계산")

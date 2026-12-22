@@ -142,6 +142,30 @@ class ScriptTests(TestCase):
         picked = {p[1] for p in btt.sample_pairs(self.conn, count=10, seed=1)}
         self.assertEqual(picked, {"c", "d"})
 
+    def test_sample_pairs_prefer_unchecked_pairs(self):
+        self.conn.executemany("INSERT INTO station_times VALUES (?,?,?,?,?)", [
+            ("a", "c", 30, 0, "t"), ("a", "d", 40, 0, "t"), ("a", "f", 50, 0, "t"),
+        ])
+        self.conn.execute("INSERT INTO transit_validation VALUES ('t', 'a', 'c', 30, 31)")
+        picked = [p[1] for p in btt.sample_pairs(self.conn, count=2, seed=1)]
+        self.assertEqual(sorted(picked), ["d", "f"])
+        topped_up = {p[1] for p in btt.sample_pairs(self.conn, count=5, seed=1)}
+        self.assertEqual(topped_up, {"c", "d", "f"})
+
+    def test_fresh_table_still_validates_nightly(self):
+        self._build()
+        btt.set_graph_version(self.conn, transit.GRAPH_VERSION)
+        calls = []
+        with mock.patch.object(btt, "validate", lambda *a, **k: calls.append(1)), \
+             mock.patch.object(btt, "fetch_routes") as fetch, \
+             mock.patch.object(btt, "PRECOMPUTED_DB_PATH", str(Path(self._tmp.name) / "pre.db")), \
+             mock.patch.object(btt, "load_stations", lambda: {}), \
+             mock.patch.object(btt, "datetime", mock.Mock(now=lambda: self.now)):
+            self.conn.commit()
+            self.assertEqual(btt.main([]), 0)
+        fetch.assert_not_called()
+        self.assertEqual(calls, [1])
+
     def test_write_station_times_replaces_all_rows(self):
         first = self._build()
         second = self._build()
