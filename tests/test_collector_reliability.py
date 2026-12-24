@@ -596,6 +596,70 @@ class CollectorRetryPassTests(CollectorHarness):
         self.assertIn("- 202608 서울 서초구 (11650): [22]", output)
 
 
+class CircuitBreakerTests(TestCase):
+    """API 전면 장애 날 상한을 다 태우지 않고 일찍 끊는지 본다 (2026-12-23 재발 방지)."""
+
+    def units(self, count):
+        from lib.collection_pass import CollectionUnit
+        return [CollectionUnit("202612", "서울", f"지역{i}", f"11{i:03d}")
+                for i in range(count)]
+
+    def test_consecutive_failures_abort_remaining_and_retry(self):
+        from lib.collection_pass import collect_units
+        calls = []
+
+        def always_fail(unit, timeout):
+            calls.append(unit.code)
+            raise MolitApiError("22", "quota")
+
+        stats = collect_units(self.units(50), always_fail,
+                              max_consecutive_failures=5, log=lambda *a: None)
+        self.assertTrue(stats.circuit_open)
+        self.assertEqual(len(calls), 5)  # 남은 단위도 2차 패스도 시도하지 않는다
+        self.assertEqual(stats.failed, 50)
+        self.assertIn("Circuit open", "\n".join(stats.summary_lines()))
+
+    def test_success_resets_consecutive_counter(self):
+        from lib.collection_pass import collect_units
+        # 1차 패스 6건 뒤 2차 패스 4건은 전부 회복한다
+        outcomes = iter([False, False, True, False, False, True,
+                         True, True, True, True])
+
+        def flaky(unit, timeout):
+            if next(outcomes):
+                return 1, 0
+            raise MolitApiError("22", "quota")
+
+        stats = collect_units(self.units(6), flaky,
+                              max_consecutive_failures=3, log=lambda *a: None)
+        self.assertFalse(stats.circuit_open)
+        self.assertEqual(stats.succeeded, 6)  # 실패 4건은 2차 패스에서 회복
+
+
+class RetryReserveTests(TestCase):
+    def test_first_pass_stops_early_so_retry_gets_time(self):
+        from lib.collection_pass import CollectionUnit, collect_units
+        units = [CollectionUnit("202612", "서울", f"지역{i}", f"11{i:03d}")
+                 for i in range(4)]
+        now = [0.0]
+        attempts = []
+
+        def fetch(unit, timeout):
+            attempts.append((unit.code, timeout))
+            now[0] += 30  # 단위마다 30초 소요
+            if unit.code == "11000" and timeout == 10:
+                raise MolitApiError("HTTP", "slow")
+            return 1, 0
+
+        # 상한 100초, 예약분 20초 -> 1차 패스는 80초 지점에서 멈추고
+        # 실패한 첫 단위가 2차 패스(30초 타임아웃)로 회복해야 한다.
+        stats = collect_units(units, fetch, max_runtime_seconds=100,
+                              clock=lambda: now[0], log=lambda *a: None)
+        self.assertIn(("11000", 30), attempts)
+        self.assertEqual(stats.retry_succeeded, 1)
+        self.assertTrue(stats.budget_exceeded)  # 마지막 단위는 미시도
+
+
 class RentCollectorFailureReportingTests(CollectorHarness):
     module = collector_rent
 

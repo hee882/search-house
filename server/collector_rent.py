@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 from lib import deal_store
 from lib.collection_pass import (DEFAULT_MAX_RUNTIME_SECONDS, CollectionUnit,
-                                 collect_units)
+                                 collect_units, write_step_summary)
 from lib.molit_response import MolitApiError, mask_service_key, parse_molit_response
 
 load_dotenv()
@@ -77,8 +77,10 @@ def parse_int(val):
 def fetch_and_save_rent(city_code, deal_ymd, timeout=10):
     """한 지역·한 달을 수집해 (저장 건수, 건너뛴 건수) 를 돌려준다. API 오류는 MolitApiError."""
     session = requests.Session()
+    # read 타임아웃까지 재시도하면 실패 단위 하나가 타임아웃의 4배를 쓴다.
+    # 느린 API 방어용 재시도는 collection_pass 의 2차 패스가 맡는다.
     retry = Retry(
-        total=3, read=3, connect=3,
+        total=3, read=0, connect=3,
         backoff_factor=0.3,
         status_forcelist=(500, 502, 503, 504),
     )
@@ -284,6 +286,7 @@ def run_collector(target_month=None, months=3, backfill=2,
     if stats is not None:
         for line in stats.summary_lines():
             print(line)
+        write_step_summary(stats, "전월세 수집")
 
     # API가 오류에도 HTTP 200 을 주기 때문에 여기서 실패로 끝내지 않으면
     # 워크플로가 성공으로 보여 수집 중단을 알아채지 못한다.
