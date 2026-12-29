@@ -59,6 +59,7 @@ def ensure_schema(conn):
             to_station TEXT NOT NULL,
             graph_minutes REAL NOT NULL,
             kakao_minutes REAL NOT NULL,
+            mode TEXT,  -- 카카오 경로 종류: rail(전철만) · bus(버스 포함) · unknown
             PRIMARY KEY (checked_at, from_station, to_station)
         );
         CREATE TABLE IF NOT EXISTS transit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -74,6 +75,9 @@ def ensure_schema(conn):
         );
         """
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(transit_validation)")}
+    if "mode" not in columns:
+        conn.execute("ALTER TABLE transit_validation ADD COLUMN mode TEXT")
 
 
 def load_stations():
@@ -193,8 +197,39 @@ def sample_pairs(conn, count=SAMPLE_PAIRS, seed=None):
     return picked
 
 
-def kakao_transit_minutes(session, api_key, origin, dest):
-    """카카오 대중교통 경로 조회의 첫 경로 총 소요시간(분). 실패하면 None."""
+_MODE_KEYS = ("type", "vehicle", "mode")
+_BUS_WORDS = ("BUS", "버스")
+_RAIL_WORDS = ("SUBWAY", "TRAIN", "RAIL", "METRO", "지하철", "전철")
+
+
+def _mode_strings(node):
+    """경로 JSON 안에서 이름에 type·vehicle·mode 가 든 키의 문자열 값을 모은다."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, str) and any(k in key.lower() for k in _MODE_KEYS):
+                yield value.upper()
+            else:
+                yield from _mode_strings(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _mode_strings(item)
+
+
+def route_mode(route):
+    """카카오 경로 하나가 전철만 타는지(rail), 버스를 섞는지(bus), 알 수 없는지(unknown)."""
+    values = list(_mode_strings(route))
+    if any(w in v for v in values for w in _BUS_WORDS):
+        return "bus"
+    if any(w in v for v in values for w in _RAIL_WORDS):
+        return "rail"
+    return "unknown"
+
+
+def kakao_transit_route(session, api_key, origin, dest):
+    """카카오 대중교통 경로 → (분, 종류). 전철만 타는 경로가 있으면 그걸, 없으면 첫 경로. 실패하면 None.
+
+    역→역 표는 전철만 계산하므로, 버스 섞인 경로와 비교하면 오차가 커 보인다 (2026-12-29 대조 분석).
+    """
     try:
         res = session.get(
             KAKAO_TRANSIT_URL,
@@ -208,10 +243,21 @@ def kakao_transit_minutes(session, api_key, origin, dest):
     if res.status_code != 200:
         return None
     routes = res.json().get("routes") or []
-    if not routes:
+    timed = [(r, (r.get("properties") or {}).get("totalTime")) for r in routes]
+    timed = [(r, t) for r, t in timed if isinstance(t, (int, float))]
+    if not timed:
         return None
-    seconds = (routes[0].get("properties") or {}).get("totalTime")
-    return seconds / 60 if isinstance(seconds, (int, float)) else None
+    for route, seconds in timed:
+        if route_mode(route) == "rail":
+            return seconds / 60, "rail"
+    route, seconds = timed[0]
+    return seconds / 60, route_mode(route)
+
+
+def kakao_transit_minutes(session, api_key, origin, dest):
+    """카카오 대중교통 경로 소요시간(분). 실패하면 None."""
+    found = kakao_transit_route(session, api_key, origin, dest)
+    return found[0] if found else None
 
 
 def summarize(results):
@@ -230,18 +276,26 @@ def validate(conn, stations_by_name, api_key, now, session=None, seed=None, paus
     session = session or requests.Session()
     stamp = now.isoformat(timespec="seconds")
     results = []
+    rail = []
     for origin, dest, graph_min in sample_pairs(conn, seed=seed):
-        kakao_min = kakao_transit_minutes(session, api_key, stations_by_name[origin], stations_by_name[dest])
-        if kakao_min is None:
+        found = kakao_transit_route(session, api_key, stations_by_name[origin], stations_by_name[dest])
+        if found is None:
             continue
-        conn.execute("INSERT OR REPLACE INTO transit_validation VALUES (?, ?, ?, ?, ?)",
-                     (stamp, origin, dest, graph_min, round(kakao_min, 1)))
+        kakao_min, mode = found
+        conn.execute(
+            "INSERT OR REPLACE INTO transit_validation "
+            "(checked_at, from_station, to_station, graph_minutes, kakao_minutes, mode) VALUES (?, ?, ?, ?, ?, ?)",
+            (stamp, origin, dest, graph_min, round(kakao_min, 1), mode))
         results.append((graph_min, kakao_min))
+        if mode == "rail":
+            rail.append((graph_min, kakao_min))
         time.sleep(pause)
     conn.commit()
     count, within, mean_err = summarize(results)
     verdict = "통과" if count and within >= PASS_TARGET_SHARE else "미달"
     print(f"대조 {count}쌍: 5분 안 {within:.0%}, 평균 오차 {mean_err:.1f}분 → 기준(80%) {verdict}")
+    r_count, r_within, r_err = summarize(rail)
+    print(f"  그중 카카오도 전철만 탄 {r_count}쌍: 5분 안 {r_within:.0%}, 평균 오차 {r_err:.1f}분")
     return count, within, mean_err
 
 

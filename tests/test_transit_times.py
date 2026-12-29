@@ -146,7 +146,7 @@ class ScriptTests(TestCase):
         self.conn.executemany("INSERT INTO station_times VALUES (?,?,?,?,?)", [
             ("a", "c", 30, 0, "t"), ("a", "d", 40, 0, "t"), ("a", "f", 50, 0, "t"),
         ])
-        self.conn.execute("INSERT INTO transit_validation VALUES ('t', 'a', 'c', 30, 31)")
+        self.conn.execute("INSERT INTO transit_validation (checked_at, from_station, to_station, graph_minutes, kakao_minutes) VALUES ('t', 'a', 'c', 30, 31)")
         picked = [p[1] for p in btt.sample_pairs(self.conn, count=2, seed=1)]
         self.assertEqual(sorted(picked), ["d", "f"])
         topped_up = {p[1] for p in btt.sample_pairs(self.conn, count=5, seed=1)}
@@ -210,11 +210,33 @@ class ScriptTests(TestCase):
             ("가", "라", 30.0, 1, "t"), ("나", "라", 20.0, 1, "t"), ("가", "나", 5.0, 0, "t"),
         ])
         stations = {n: {"lat": 37.5, "lng": 127.0} for n in KNOWN}
-        with mock.patch.object(btt, "kakao_transit_minutes", side_effect=[32.0, 40.0]):
+        with mock.patch.object(btt, "kakao_transit_route", side_effect=[(32.0, "rail"), (40.0, "bus")]):
             count, within, _ = btt.validate(self.conn, stations, "k", self.now, session=mock.Mock(), seed=1, pause=0)
         self.assertEqual(count, 2)  # 5분 구간은 표본에서 빠진다
         self.assertEqual(within, 0.5)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM transit_validation").fetchone()[0], 2)
+        modes = sorted(r[0] for r in self.conn.execute("SELECT mode FROM transit_validation"))
+        self.assertEqual(modes, ["bus", "rail"])
+
+    def test_prefers_rail_only_kakao_route(self):
+        bus = {"properties": {"totalTime": 1500}, "sections": [{"type": "WALK"}, {"type": "BUS"}]}
+        rail = {"properties": {"totalTime": 1800}, "sections": [{"type": "WALK"}, {"type": "SUBWAY"}]}
+        session = mock.Mock()
+        session.get.return_value = mock.Mock(status_code=200, json=lambda: {"routes": [bus, rail]})
+        st = {"lat": 37.5, "lng": 127.0}
+        self.assertEqual(btt.kakao_transit_route(session, "k", st, st), (30, "rail"))
+        session.get.return_value = mock.Mock(status_code=200, json=lambda: {"routes": [bus]})
+        self.assertEqual(btt.kakao_transit_route(session, "k", st, st), (25, "bus"))
+        self.assertEqual(btt.route_mode({"properties": {"totalTime": 60}}), "unknown")
+
+    def test_old_validation_table_gets_mode_column(self):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE transit_validation (checked_at TEXT, from_station TEXT, to_station TEXT, "
+                     "graph_minutes REAL, kakao_minutes REAL)")
+        btt.ensure_schema(conn)
+        btt.ensure_schema(conn)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(transit_validation)")]
+        self.assertIn("mode", cols)
 
 
 class FetchRoutesTests(TestCase):
